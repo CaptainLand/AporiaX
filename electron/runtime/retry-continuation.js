@@ -1,4 +1,26 @@
 import { resolve } from 'node:path';
+import { taskModelChanged } from '../../shared/task-model-selection.js';
+
+const mainRequestContext = new Set(['cloud-response:main', 'loop-continuation:main']);
+const mainRequestCheckpoint = new Set(['cloud-request:main', 'incomplete-response:main']);
+const withoutKeys = (obj, keys) => Object.fromEntries(Object.entries(obj || {}).filter(([key]) => !keys.has(key)));
+
+function forSelectedModel(context, request) {
+  if (!taskModelChanged(context, request)) return context;
+  const saved = context.checkpoint?.agents?.['cloud-request:main']?.identity;
+  const response = context.contexts?.['cloud-response:main'];
+  // Keep confirmed text as history, not as a reply from the new model. Do not
+  // execute tool calls from a response that never entered the tool ledger.
+  const previousText = saved?.quotaPause?.afterResponse && saved.status === 'received' && saved.clientRequestId && response?.clientRequestId === saved.clientRequestId
+    && typeof response.result?.message?.content === 'string' ? response.result.message.content : '';
+  return {
+    ...context,
+    modelChanged: true,
+    previousModelText: previousText,
+    checkpoint: { ...context.checkpoint, agents: withoutKeys(context.checkpoint?.agents, mainRequestCheckpoint) },
+    contexts: withoutKeys(context.contexts, mainRequestContext),
+  };
+}
 
 const root = value => process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value);
 const invalid = message => Object.assign(new Error(message), { code: 'RETRY_CONTINUATION_UNAVAILABLE' });
@@ -35,7 +57,7 @@ export async function loadTaskContinuation(request, load) {
     if (context.resumedByRunId) { id = context.resumedByRunId; continue; }
     if (context.status === 'completed' && request.retryMode === 'continue')
       throw invalid('这一轮已经完成，请基于现有成果提出新的要求。');
-    return context;
+    return forSelectedModel(context, request);
   }
   throw invalid('接续记录过长，未从头重做。');
 }

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { validateApprovalResponse } from "./approval-response.js";
 import { withDurableRun } from "../runtime/durable-run.js";
 import { preserveDeliveredReply } from '../../shared/reply-delivery.js';
+import { taskModelChanged } from '../../shared/task-model-selection.js';
 import { createRunControl } from "../runtime/run-control.js";
 import { continueWitness } from '../runtime/witness-continuation.js';
 import { createWitnessJournalWriter, WITNESS_DELTA_EVENT } from '../runtime/witness-journal.js';
@@ -30,6 +31,7 @@ import {
   readRunEvidence,
   readClarificationLedger,
   writeClarificationLedger,
+  maintainRunJournalStore,
 } from "../run-store.js";
 
 function createAbortError(message = "The task was interrupted.") {
@@ -64,6 +66,28 @@ export class HarnessTaskRuntime {
   #startingRuns = new Map();
   #activeListeners = new Set();
   #finishedListeners = new Set();
+  #lastMaintenanceAt = 0;
+  #completedSinceMaintenance = 0;
+  #maintenanceTimer = null;
+  #scheduleMaintenance() {
+    this.#completedSinceMaintenance += 1;
+    if (this.#maintenanceTimer || this.hasActiveRuns()) return;
+    const now = Date.now();
+    if (this.#completedSinceMaintenance < 5 && now - this.#lastMaintenanceAt < 10 * 60 * 1000) return;
+    this.#maintenanceTimer = setTimeout(() => {
+      this.#maintenanceTimer = null;
+      if (this.hasActiveRuns()) return;
+      this.#lastMaintenanceAt = Date.now();
+      this.#completedSinceMaintenance = 0;
+      let directory = "";
+      try { directory = this.#directory(); } catch { return; }
+      void maintainRunJournalStore(directory, {
+        keepRunIds: [...this.#activeRuns.keys(), ...this.#startingRuns.keys()],
+        canRebuild: () => !this.hasActiveRuns(),
+      }).catch(() => {});
+    }, 1500);
+    this.#maintenanceTimer.unref?.();
+  }
   subscribeActiveRuns(listener) {
     this.#activeListeners.add(listener);
     listener(this.listActiveRuns());
@@ -157,7 +181,21 @@ export class HarnessTaskRuntime {
     record.pendingEvents.push(event);
     record.pendingBytes += Buffer.byteLength(JSON.stringify(event));
     if (this.#startingRuns.has(record.runId)) return;
-    const stream = ["response.delta", "witness.updated", WITNESS_DELTA_EVENT].includes(event.type);
+    const stream = [
+      "response.delta",
+      "response.progress",
+      "response.activity",
+      "response.reset",
+      "witness.updated",
+      WITNESS_DELTA_EVENT,
+      "context.usage",
+      "tool.progress",
+      "subagent.tool.progress",
+      "subagent.progress",
+      "tool.requested",
+      "tool.started",
+      "file.changed",
+    ].includes(event.type);
     if (!stream || record.pendingEvents.length >= 64 || record.pendingBytes >= 64_000) {
       this.#flushJournal(record);
     } else if (!record.journalTimer) {
@@ -235,6 +273,7 @@ export class HarnessTaskRuntime {
       workspacePath: record.workspacePath || "",
       phase: this.#startingRuns.has(record.runId) ? "preparing" : "running",
       paused: record.control.paused,
+      activeRequests: record.control.activeRequests || 0,
       pauseReasons: record.control.snapshot().pauseReasons,
       clarifications: record.clarification?.snapshot() || [],
       startedAt: record.startedAt,
@@ -331,6 +370,8 @@ export class HarnessTaskRuntime {
       taskId: String(taskId || ""),
       clientId: String(clientId || ""),
       workspacePath: metadata?.workspacePath || "",
+      providerId: metadata?.providerId,
+      modelId: metadata?.modelId,
       controller,
       control,
       journalTail: Promise.resolve(),
@@ -511,6 +552,7 @@ export class HarnessTaskRuntime {
         await durableWrite(() => saveRunCheckpoint(this.#directory(), safeRunId, { scopeId: "clarification", key: clarificationKey }));
         const result = await withDurableRun({
           requestTrace: { taskId: record.taskId, runId: safeRunId },
+          getEventBus: () => this.#eventBus,
           requestCheckpoints: { ...recoveryContext?.checkpoint?.agents },
           recoveryContexts: recoveryContext?.contexts || {},
           control,
@@ -588,6 +630,7 @@ export class HarnessTaskRuntime {
           approval.resolve({ approved: false, interrupted: true });
         }
         if (this.#activeRuns.size === 0) {
+          this.#scheduleMaintenance();
           try {
             this.#onIdle?.();
           } catch {
@@ -607,9 +650,15 @@ export class HarnessTaskRuntime {
     };
   }
 
-  interrupt(runId, { clientId = "" } = {}) {
+  interrupt(runId, { clientId = "", pausedModelSwitch = null } = {}) {
     const record = this.#activeRuns.get(String(runId || "")) || this.#startingRuns.get(String(runId || ""));
     if (!record || !clientCanControl(record, clientId)) return false;
+    if (pausedModelSwitch) {
+      const state = this.getActiveRun(runId);
+      if (state.phase !== 'running' || !state.paused || state.activeRequests > 0 || state.pendingApprovals ||
+          state.pauseReasons.includes('clarification') || record.controller.signal.aborted ||
+          !taskModelChanged(record, pausedModelSwitch)) return false;
+    }
     record.clarification?.cancel().catch((error) => this.#persistenceFailed(record, error));
     record.controller.abort();
     record.control.abort();

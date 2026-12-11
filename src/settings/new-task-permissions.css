@@ -1,0 +1,28 @@
+.new-task-file-access .field-label,
+.new-task-approval .config-title { margin-top: 0; }
+.new-task-approval .config-title { margin-bottom: 0; }
+.new-task-external-access { display: grid; gap: 2px; margin-top: 10px; }
+.new-task-external-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--gray-11);
+  font-size: var(--text-xs);
+}
+.new-task-external-heading strong { font-weight: var(--weight-medium); }
+.new-task-access-status {
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--gray-3);
+  color: var(--gray-11);
+}
+.new-task-external-access .field-hint { margin-top: 0; }
+.new-task-file-access .segmented-control button:disabled { cursor: not-allowed; opacity: .55; }
+.new-task-approval .approval-mode-config > .segmented-control {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 520px) {
+  .new-task-approval .approval-mode-config > .segmented-control { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

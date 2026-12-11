@@ -341,13 +341,31 @@ export function createWitnessMonitor({
       case 'subagent.response.cloud.auth': {
         if (!['refreshing', 'reconciling', 'retrying', 'recovered', 'pending', 'failed'].includes(event.stage)) break;
         const blocked = ['pending', 'failed'].includes(event.stage);
-        addRecord({ key: `cloud-auth:${event.agentId || 'main'}:${recordCounter + 1}`, timestamp,
-          kind: blocked ? 'warning' : 'checkpoint', status: blocked ? 'blocked' : 'completed',
-          eventType: `response.cloud.auth.${event.stage}`, actor: event.agentId ? 'subagent' : 'main', agentId: event.agentId, role: event.role });
+        const authStatus = blocked ? 'blocked' : event.stage === 'recovered' ? 'completed' : 'waiting';
+        const key = `cloud-auth:${event.agentId || 'main'}`;
+        const eventType = `response.cloud.auth.${event.stage}`;
+        const prior = recordIndex.get(key);
+        if (prior?.status === 'waiting' && event.stage !== 'refreshing') {
+          prior.eventType = eventType;
+          prior.status = authStatus;
+          prior.kind = blocked ? 'warning' : 'checkpoint';
+          prior.lastActivityAt = isoTime(timestamp);
+          prior.completedAt = authStatus === 'waiting' ? null : isoTime(timestamp);
+        } else {
+          if (prior?.status === 'waiting') finishRecord(key, { type: 'response.cloud.auth.pending',
+            status: 'blocked', timestamp: isoTime(timestamp) });
+          addRecord({ key, timestamp, kind: blocked ? 'warning' : 'checkpoint', status: authStatus,
+            eventType, actor: event.agentId ? 'subagent' : 'main', agentId: event.agentId, role: event.role });
+        }
         break;
       }
       case "response.attempt.completed":
       case "subagent.response.attempt.completed": {
+        const auth = recordIndex.get(`cloud-auth:${event.agentId || 'main'}`);
+        if (auth?.status === 'waiting') {
+          auth.kind = 'warning';
+          finishRecord(auth.key, { ...event, type: 'response.cloud.auth.pending', status: 'blocked' });
+        }
         const record = recordIndex.get(`cloud-queue:${event.agentId || 'main'}`);
         if (record?.status === "waiting") finishRecord(record.key, { ...event, type: "response.cloud.queue-ended" }, event.status === "completed");
         break;
@@ -609,6 +627,7 @@ export function createWitnessMonitor({
       }
       case "instructions.loaded":
       case "memory.updated":
+      case "context.model-switched":
       case "context.compacted":
         addRecord({
           key: `${event.type}:${timestamp}`,
@@ -618,6 +637,7 @@ export function createWitnessMonitor({
           actor: event.type === "memory.updated" ? "witness" : "main",
           status: "completed",
           detail:
+            event.modelName ||
             event.fact?.content ||
             event.files?.join(", ") ||
             `${event.compactedMessages || 0}`,

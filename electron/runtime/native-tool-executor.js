@@ -6,7 +6,7 @@ import { readBounded } from './task-acceptance.js';
 import { mutateWorkspaceFiles, prepareFileDeletion } from "./workspace-mutations.js";
 import { createWorkspaceArchive } from './workspace-archive.js';
 import { prepareSafeProcessWorkspace } from '../sandbox-runtime.js';
-import { toolPreflightError } from './durable-run.js';
+import { markToolPreflightFailure, toolPreflightError } from './durable-run.js';
 import { cleanupTemporaryCheck, registerTemporaryCheck, validateTemporaryCheckCreation, prepareTemporaryCheckUpdate, completeTemporaryCheckUpdate } from "./temporary-check-files.js";
 import { readSkillResource, searchSkills } from "../skill-resources.js";
 import { wordImageInfo } from "../word-images.js";
@@ -426,6 +426,8 @@ export function createNativeToolExecutor({
         afterMissing: true, deleted: true, ...calculateLineChanges(beforeContent, "") } };
     }
 
+    let fileMutationCommitted = false;
+    try {
     if (toolName === "write_file") {
       if (
         typeof input.content !== "string" ||
@@ -448,6 +450,7 @@ export function createNativeToolExecutor({
       const temporaryUpdate = created ? null : await prepareTemporaryCheckUpdate(workspaceRoot, input.path, previousContent);
       const lineChanges = calculateLineChanges(previousContent, input.content);
       throwIfAborted(signal);
+      fileMutationCommitted = true;
       await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: created ? null : Buffer.from(previousContent), after: Buffer.from(input.content) }] });
       const temporaryRetained = await completeTemporaryCheckUpdate(temporaryUpdate, input.content);
       if (input.temporary_self_check === true) await registerTemporaryCheck(workspaceRoot, input.path, input.content);
@@ -476,7 +479,7 @@ export function createNativeToolExecutor({
     if (toolName === 'delete_file') {
       const { filePath, previous, beforeContent, binary, sha256, bytes, fileBacked } = await prepareFileDeletion(workspaceRoot, input, { signal });
       let recovery = null;
-      if (!input.dry_run) recovery = await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: previous, after: null }] });
+      if (!input.dry_run) { fileMutationCommitted = true; recovery = await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: previous, after: null }] }); }
       return { modelResult: { path: input.path, deleted: !input.dry_run, dryRun: Boolean(input.dry_run), bytes, sha256, recoverable: recovery?.status === 'committed' },
         ...(input.dry_run ? {} : { change: { path: input.path, beforeContent, afterContent: '', beforeMissing: false, afterMissing: true, deleted: true, created: false, reverted: false, binary,
           ...(fileBacked ? { source: 'file-deletion', fileSnapshot: { manifestPath: recovery.manifestPath, sha256, bytes }, artifact: { label: '文件快照' }, additions: 0, deletions: 0 } : calculateLineChanges(beforeContent, '')) } }) };
@@ -540,6 +543,7 @@ export function createNativeToolExecutor({
           });
         }
         if (!input.dry_run) {
+          fileMutationCommitted = true;
           await mutateWorkspaceFiles({ workspaceRoot, signal, edits: prepared.map((item) => ({
             path: item.filePath,
             before: item.created ? null : Buffer.from(item.previousContent),
@@ -598,6 +602,7 @@ export function createNativeToolExecutor({
       if (!input.dry_run) {
         const temporaryUpdate = await prepareTemporaryCheckUpdate(workspaceRoot, input.path, previousContent);
         throwIfAborted(signal);
+        fileMutationCommitted = true;
         await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: Buffer.from(previousContent), after: Buffer.from(nextContent) }] });
         await completeTemporaryCheckUpdate(temporaryUpdate, nextContent);
       }
@@ -621,6 +626,11 @@ export function createNativeToolExecutor({
           ...lineChanges,
         } }),
       };
+    }
+
+    } catch (error) {
+      if (!fileMutationCommitted) markToolPreflightFailure(error);
+      throw error;
     }
 
     if (toolName === "lsp") {

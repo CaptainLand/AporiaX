@@ -14,6 +14,7 @@ import { preserveDeliveredReply } from '../shared/reply-delivery.js';
 import { taskExecutionMode } from "./state/execution-mode.js";
 import { reasoningState } from './models/reasoning-state.js';
 import { providerModelsById, buildProviderModels } from "./state/provider-models.js";
+import { taskModelChanged } from "../shared/task-model-selection.js";
 import { ModelVisionSettings } from "./settings/ModelVisionSettings.jsx";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
@@ -53,6 +54,7 @@ import {
   Pause,
   Play,
   Plus,
+  Puzzle,
   RotateCcw,
   Search,
   Settings2,
@@ -103,7 +105,10 @@ import { CollapsedDropRail } from "./workbench/CollapsedDropRail.jsx";
 import { WorkbenchContext, useWorkbench } from "./workbench/use-workbench.js";
 import { SettingsPanel } from "./settings/SettingsPanel.jsx";
 import { PermissionsSettings } from "./settings/PermissionsSettings.jsx";
+import { NewTaskPermissions } from "./settings/NewTaskPermissions.jsx";
+import { useTaskApprovalChoice } from "./settings/ApproveAllWarning.jsx";
 import { CommunityMarketSettings } from "./settings/CommunityMarketSettings.jsx";
+import { CreativePluginsSettings } from "./settings/CreativePluginsSettings.jsx";
 import { ExtensionsSettings } from "./settings/ExtensionsSettings.jsx";
 import { ProfessionalRolesSettings } from './settings/ProfessionalRolesSettings.jsx';
 import { LocalAccountPanel } from "./account/LocalAccountPanel.jsx";
@@ -115,7 +120,7 @@ import { ExternalControlPanel } from "./control/ExternalControlPanel.jsx";
 import { AccountProvider, useAccount } from "./account/AccountContext.jsx";
 import { ModelSetupActions } from "./models/ModelSetupActions.jsx";
 import { TutorialLink } from "./help/TutorialLink.jsx";
-import { IconButton, SegmentedControl, Switch } from "./components/Controls.jsx";
+import { IconButton, Switch } from "./components/Controls.jsx";
 import {
   getAvailableModels,
   getDefaultTaskConfig,
@@ -132,6 +137,8 @@ import {
   updateTaskMessageById,
 } from "./state/task-store-core.js";
 import { createTaskCheckpointWriter } from "./state/task-checkpoint-writer.js";
+import { recentPetTaskSummaries } from "../shared/desktop-pet-task-context.js";
+import { createDesktopPetDialogueIndex } from "./state/desktop-pet-dialogue-index.js";
 import {
   executeTaskRetry,
   hasRendererTaskRun,
@@ -140,6 +147,7 @@ import {
 import { useTaskStore } from "./state/useTaskStore.js";
 import { useHarnessEvents } from "./hooks/useHarnessEvents.js";
 import { AUTO_RETRY_KEY, AUTO_RETRY_MAX, autoRetryDelay, canResumeAutomatically, createAutoRetryQueue, normalizeAutoRetry } from "./state/automatic-retry.js";
+import { CREATIVE_PLUGINS, CREATIVE_PLUGINS_KEY, isCreativePluginEnabled, normalizeCreativePlugins } from "./state/creative-plugins.js";
 import "./styles.css";
 import "./settings/provider-workbench.css";
 import "./settings/general-workbench.css";
@@ -706,9 +714,9 @@ function Sidebar({
             {tr("在资源管理器中打开", "Open in File Explorer")}
           </button>
           <div className="sidebar-context-divider" />
-          <button type="button" role="menuitem" disabled={!contextTask.workspacePath} onClick={() => { onToggleKnowledge(contextTask.id); setContextMenu(null); }}>
+          {onToggleKnowledge && <button type="button" role="menuitem" disabled={!contextTask.workspacePath} onClick={() => { onToggleKnowledge(contextTask.id); setContextMenu(null); }}>
             <Brain size={15} />{contextTask.knowledgeEnabled ? tr("关闭项目知识", "Disable project knowledge") : tr("开启项目知识", "Enable project knowledge")}
-          </button>
+          </button>}
           <button
             className="danger"
             type="button"
@@ -752,6 +760,7 @@ function Sidebar({
 
 function NewTaskModal({
   providers,
+  showProjectKnowledge,
   projects = [],
   initialProjectId = "",
   onClose,
@@ -773,6 +782,12 @@ function NewTaskModal({
   const [config, setConfig] = useState(() =>
     getDefaultTaskConfig(providers),
   );
+  const approvalMode = taskApprovalMode(config);
+  const { selectApproval, warning: approvalWarning } = useTaskApprovalChoice(
+    { id: "new-task-draft", executionMode: config.executionMode },
+    approvalMode,
+    patch => setConfig(current => ({ ...current, ...patch })),
+  );
   const [selectingFolder, setSelectingFolder] = useState(false);
   const [knowledge, setKnowledge] = useState({ knowledgeEnabled: false, knowledgeProjectId: "" });
   useEffect(() => { setKnowledge({ knowledgeEnabled: false, knowledgeProjectId: "" }); }, [workspacePath]);
@@ -781,11 +796,11 @@ function NewTaskModal({
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !approvalWarning && !event.defaultPrevented) onClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, approvalWarning]);
 
   const selectWorkspace = async () => {
     setSelectingFolder(true);
@@ -825,9 +840,10 @@ function NewTaskModal({
   const submit = (event) => {
     event.preventDefault();
     const trimmedTitle = title.trim();
-    if ((!workspacePath && !trimmedTitle) || !hasModels) return;
+    if ((!workspacePath && !trimmedTitle) || !hasModels || approvalWarning) return;
     onCreate({
       ...config,
+      approvalMode,
       ...knowledge,
       title:
         trimmedTitle ||
@@ -943,49 +959,10 @@ function NewTaskModal({
             />
           </section>
 
-          <TaskKnowledgeControls workspacePath={workspacePath} enabled={knowledge.knowledgeEnabled} projectId={knowledge.knowledgeProjectId} onChange={(patch) => setKnowledge((current) => ({ ...current, ...patch }))} />
+          {showProjectKnowledge && <TaskKnowledgeControls workspacePath={workspacePath} enabled={knowledge.knowledgeEnabled} projectId={knowledge.knowledgeProjectId} onChange={(patch) => setKnowledge((current) => ({ ...current, ...patch }))} />}
 
-          <section className="form-section">
-            <label className="field-label">{tr("文件权限", "File access")}</label>
-            <SegmentedControl
-              value={config.permission}
-              ariaLabel={tr("文件权限", "File access")}
-              options={[
-                { value: "read-only", label: tr("只读", "Read only") },
-                { value: "workspace-write", label: tr("工作区读写", "Workspace write") },
-              ]}
-              onChange={(permission) =>
-                setConfig((current) => ({ ...current, permission }))
-              }
-            />
-          </section>
-
-          <section className="form-section configuration-card">
-            <div className="config-row approval-mode-config">
-              <div className="config-copy">
-                <div className="config-title">
-                  <ShieldCheck size={16} />
-                  <span>{tr("命令自动执行", "Automatic command execution")}</span>
-                </div>
-                <p>
-                  {tr(
-                    "默认全自动，无需首次批准。命令、文件读取、网络及发布操作使用本机权限；越界/不明删除仍询问。脚本和 MCP 的间接行为无法保证拦截。",
-                    "Full auto by default, without first-use approval. Commands, file reads, network and publishing use host authority. External/ambiguous deletion still asks; indirect script/MCP effects cannot be guaranteed blocked.",
-                  )}
-                </p>
-              </div>
-              <SegmentedControl
-                value={taskApprovalMode(config.approvalMode)}
-                ariaLabel={tr("审批模式", "Approval mode")}
-                options={[
-                  { value: "full-auto", label: tr("全自动", "Full auto") },
-                  { value: "smart-auto", label: tr("智能", "Smart") },
-                  { value: "manual", label: tr("手动", "Manual") },
-                ]}
-                onChange={(approvalMode) => setConfig((current) => ({ ...current, approvalMode }))}
-              />
-            </div>
-          </section>
+          <NewTaskPermissions hasWorkspace={Boolean(workspacePath)} permission={config.permission} approvalMode={approvalMode}
+            onPermission={permission => setConfig(current => ({ ...current, permission }))} onApproval={selectApproval} />
         </div>
 
         <div className="modal-footer">
@@ -1003,6 +980,7 @@ function NewTaskModal({
           </button>
         </div>
       </form>
+      {approvalWarning}
     </div>
   );
 }
@@ -1426,6 +1404,7 @@ function AnchorHistory({
 
 function TaskWorkspace({
   task,
+  creativePlugins,
   roleCreationRequest,
   onRoleCreationConsumed,
   clarificationFocus,
@@ -1468,16 +1447,18 @@ function TaskWorkspace({
   storageReady = true,
 }) {
   const { tr } = useI18n();
-  const restoreForTask = restoredSession?.taskId === task.id;
-  const workbench = useWorkbench(task);
+  const viewEnabled = view => isCreativePluginEnabled(creativePlugins, view);
+  const restoreForTask = restoredSession?.taskId === task.id && viewEnabled(restoredSession.view);
+  const workbench = useWorkbench(task, creativePlugins);
   const [viewState, setViewState] = useState(() => {
     const view = restoreForTask ? restoredSession.view : "dialogue";
     return { taskId: task.id, view, visited: new Set([view]) };
   });
   const sameViewTask = viewState.taskId === task.id;
-  const activeView = sameViewTask ? viewState.view : "dialogue";
-  const hasVisitedView = view => view === activeView || (sameViewTask && viewState.visited.has(view));
-  const setActiveView = view => setViewState(current => {
+  const activeView = sameViewTask && viewEnabled(viewState.view) ? viewState.view : "dialogue";
+  const hasVisitedView = view => viewEnabled(view) && (view === activeView || (sameViewTask && viewState.visited.has(view)));
+  const setActiveView = requestedView => setViewState(current => {
+    const view = viewEnabled(requestedView) ? requestedView : "dialogue";
     if (current.taskId === task.id && current.view === view) return current;
     return { taskId: task.id, view, visited: new Set([...(current.taskId === task.id ? current.visited : []), view]) };
   });
@@ -1503,6 +1484,18 @@ function TaskWorkspace({
   const [selectionMenuOpen, setSelectionMenuOpen] = useState(false);
   const [knowledgeDialogOpen, setKnowledgeDialogOpen] = useState(false);
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
+  useEffect(() => {
+    setViewState(current => {
+      const view = viewEnabled(current.view) ? current.view : "dialogue";
+      const visited = new Set([...current.visited].filter(viewEnabled));
+      if (view === current.view && visited.size === current.visited.size) return current;
+      return { ...current, view, visited: visited.add(view) };
+    });
+    setViewMenu(current => current && !viewEnabled(current.id) ? null : current);
+    if (!viewEnabled("office")) setEnabledOfficeTasks(current => current.size ? new Set() : current);
+    if (!viewEnabled("understanding")) setKnowledgeDialogOpen(false);
+    if (!viewEnabled("route")) setRouteDialogOpen(false);
+  }, [creativePlugins]);
   const [anchorVisible, setAnchorVisible] = useState(() => {
     try { return localStorage.getItem(WORKSPACE_ANCHOR_VISIBLE_KEY) === "true"; }
     catch { return false; }
@@ -1517,6 +1510,7 @@ function TaskWorkspace({
   );
   const moreMenuRef = useRef(null);
   const threadBodyRef = useRef(null);
+  const handledNotificationFocus = useRef(null);
   const viewScrollMemoryRef = useRef((() => {
     const memory = new Map();
     if (restoreForTask) {
@@ -1716,7 +1710,7 @@ function TaskWorkspace({
   }, [viewMenu]);
 
   const switchView = (nextView) => {
-    if (nextView === activeView) return;
+    if (nextView === activeView || !viewEnabled(nextView)) return;
     rememberThreadPosition();
     setActiveView(nextView);
   };
@@ -1728,6 +1722,7 @@ function TaskWorkspace({
   };
 
   const openInSidebar = (viewId) => {
+    if (!viewEnabled(viewId)) { setViewMenu(null); return; }
     if (["workspace", "understanding"].includes(viewId) && !task.workspacePath) {
       onSelectWorkspace();
       setViewMenu(null);
@@ -1780,15 +1775,27 @@ function TaskWorkspace({
   };
 
   useEffect(() => {
-    if (clarificationFocus?.taskId !== task.id) return;
-    setActiveView("dialogue");
+    if (clarificationFocus?.taskId !== task.id || handledNotificationFocus.current === clarificationFocus) return;
+    if (activeView !== "dialogue") {
+      setActiveView("dialogue");
+      return;
+    }
     const frame = requestAnimationFrame(() => {
-      const card = document.getElementById("clarification-" + clarificationFocus.questionId);
-      card?.scrollIntoView({ block: "center" });
-      card?.querySelector("input, textarea, button")?.focus({ preventScroll: true });
+      handledNotificationFocus.current = clarificationFocus;
+      const { questionId, approvalId, assistantId } = clarificationFocus;
+      const thread = threadBodyRef.current?.querySelector(".dialogue-panel.active");
+      const card = questionId ? document.getElementById("clarification-" + questionId)
+        : approvalId ? thread?.querySelector(`[data-approval-id="${CSS.escape(approvalId)}"]`) || thread?.querySelector(".approval-card")
+        : null;
+      const turn = assistantId && thread?.querySelector(`[data-thread-turn="${CSS.escape(assistantId)}"]`);
+      if (card || turn) {
+        pendingScrollRestore.current?.();
+        (card || turn).scrollIntoView({ block: "center" });
+      }
+      if (questionId) card?.querySelector("input, textarea, button")?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
-  }, [clarificationFocus, task.id]);
+  }, [clarificationFocus, task.id, activeView]);
   const anchorToggle = <button className="workspace-anchor-toggle" type="button" aria-pressed={anchorVisible} aria-label={anchorVisible ? tr("隐藏 Anchor 快照", "Hide Anchor snapshots") : tr("显示 Anchor 快照", "Show Anchor snapshots")} title={anchorVisible ? tr("隐藏 Anchor 快照", "Hide Anchor snapshots") : tr("显示 Anchor 快照", "Show Anchor snapshots")} onClick={toggleAnchor}><History size={14} /><span>Anchor</span></button>;
 
   const workbenchBuiltins = {
@@ -1852,7 +1859,7 @@ function TaskWorkspace({
                 <PanelLeftClose size={17} />
               )}
             </IconButton>
-            <IconButton
+            {(viewEnabled("workspace") || !task.workspacePath) && <IconButton
               label={
                 task.workspacePath
                   ? tr("浏览工作区文件", "Browse workspace files")
@@ -1875,7 +1882,7 @@ function TaskWorkspace({
               ) : (
                 <Folder size={17} />
               )}
-            </IconButton>
+            </IconButton>}
             <div className="thread-heading-copy">
               <h1>{task.title}</h1>
             </div>
@@ -1952,7 +1959,7 @@ function TaskWorkspace({
                     <SquarePen size={15} />
                     {tr("重命名任务", "Rename task")}
                   </button>
-                  <button
+                  {viewEnabled("workspace") && <button
                     type="button"
                     role="menuitem"
                     disabled={!task.workspacePath}
@@ -1960,7 +1967,7 @@ function TaskWorkspace({
                   >
                     <Files size={15} />
                     {tr("文件与代码", "Files and code")}
-                  </button>
+                  </button>}
                   {TASK_SETTINGS_SIDEBAR_ENABLED && <button type="button" role="menuitem" onClick={showSettingsPanel}>
                     <Settings2 size={15} />
                     {tr("任务设置", "Task settings")}
@@ -2009,10 +2016,7 @@ function TaskWorkspace({
         <nav className="thread-view-tabs" aria-label={tr("任务视图", "Task views")}>
           {[
             { id: "dialogue", label: tr("对话", "Dialogue") },
-            { id: "route", label: tr("执行记录", "Route") },
-            { id: "workspace", label: tr("工作区", "Workspace") },
-            { id: "understanding", label: tr("项目知识", "Understanding") },
-            { id: "office", label: tr("Agent 工位", "Agent office") },
+            ...CREATIVE_PLUGINS.filter(plugin => viewEnabled(plugin.id)).map(plugin => ({ id: plugin.id, label: tr(plugin.zh, plugin.en) })),
           ].map((view) => (
             <button
               className={activeView === view.id ? "active" : ""}
@@ -2177,6 +2181,7 @@ function TaskWorkspace({
               refreshToken={task.understandingRevision || 0}
               onNotice={onNotice}
               onOpenFile={(path) => {
+                if (!viewEnabled("workspace")) { void workbench.openFile(path); return; }
                 setWorkspaceFocusPath(path);
                 switchView("workspace");
               }}
@@ -2186,7 +2191,7 @@ function TaskWorkspace({
             {enabledOfficeTasks.has(task.id) ? <React.Suspense fallback={<p role="status">{tr("正在打开工位…", "Opening the office…")}</p>}>
               <AgentOffice key={task.id} task={task} isRunning={isRunning} isPaused={isPaused} approval={approval} theme={theme}
                 onChat={roleId => workbench.open('teamchat', { roomId: roleId ? `role:${roleId}` : '', revision: Date.now() })}
-                onBack={() => switchView("dialogue")} onRoute={() => switchView("route")}
+                onBack={() => switchView("dialogue")} onRoute={viewEnabled("route") ? () => switchView("route") : undefined}
                 onSend={onSend} onStop={onStop} onPause={onPause} onResume={onResume} />
             </React.Suspense> : <section className="office-opt-in" aria-label={tr("Agent 工位实验功能", "Agent office experiment")}>
               <div className="office-opt-in-content">
@@ -2803,6 +2808,8 @@ function ProviderManagerModal({
 
 function ApplicationSettingsModal({
   task,
+  creativePlugins,
+  onCreativePluginChange,
   automaticRetry,
   onAutomaticRetryChange,
   onUpdateTask,
@@ -2906,6 +2913,9 @@ function ApplicationSettingsModal({
             <button type="button" className={section === 'permissions' ? 'active' : ''} onClick={() => setSection('permissions')}>
               <ShieldCheck size={16} />{tr('权限与审批', 'Permissions & approvals')}
             </button>
+            <button type="button" className={section === 'creative-plugins' ? 'active' : ''} onClick={() => setSection('creative-plugins')}>
+              <Puzzle size={16} />{tr('创意插件', 'Creative plugins')}
+            </button>
             <button type="button" className={section === 'community-market' ? 'active' : ''} onClick={() => setSection('community-market')}>
               <Store size={16} />{tr('社区插件市场', 'Community Marketplace')}
             </button>
@@ -2922,7 +2932,7 @@ function ApplicationSettingsModal({
           <main className={`application-settings-content ${section}-section`}>
             {section === 'personalization' ? <PersonalizationSettings appearance={appearance} theme={theme} onCreateWithAgent={onCreateThemeWithAgent} /> : section === 'account' ? <AccountSettings /> : section === "permissions" ? (
               <PermissionsSettings task={task} onUpdateTask={onUpdateTask} sandboxStatus={sandboxStatus} sandboxPreparing={sandboxPreparing} onPrepareSandbox={onPrepareSandbox} />
-            ) : section === "community-market" ? <CommunityMarketSettings /> : section === "agents" ? (
+            ) : section === "creative-plugins" ? <CreativePluginsSettings preferences={creativePlugins} onChange={onCreativePluginChange} /> : section === "community-market" ? <CommunityMarketSettings /> : section === "agents" ? (
               <ProfessionalRolesSettings task={task} providers={providers} onUpdateTask={onUpdateTask} onCreateWithAgent={onCreateRoleWithAgent} />
             ) : section === "general" ? (
               <>
@@ -3146,7 +3156,14 @@ function ApplicationSettingsModal({
 
 function App() {
   const { language, tr } = useI18n();
+  useEffect(() => { void window.desktop?.desktopPet?.setLanguage?.(language)?.catch(() => undefined); }, [language]);
   const [tasks, setTasks, taskStore] = useTaskStore(readStartupTasks);
+  const [creativePlugins, setCreativePlugins] = useState(() => {
+    try { return normalizeCreativePlugins(JSON.parse(localStorage.getItem(CREATIVE_PLUGINS_KEY))); }
+    catch { return normalizeCreativePlugins(null); }
+  });
+  const creativePluginsRef = useRef(creativePlugins);
+  const projectKnowledgeEnabled = isCreativePluginEnabled(creativePlugins, "understanding");
   const [automaticRetry, setAutomaticRetry] = useState(() => {
     try { return normalizeAutoRetry(JSON.parse(localStorage.getItem(AUTO_RETRY_KEY))); }
     catch { return normalizeAutoRetry(null); }
@@ -3175,6 +3192,7 @@ function App() {
   };
   const [sessionUi] = useState(readSessionUi);
   const [clarificationFocus, setClarificationFocus] = useState(null);
+  const [desktopTaskRequest, setDesktopTaskRequest] = useState(null);
   const [activeTaskId, setActiveTaskId] = useState(
     () => chooseRestoredTaskId(tasks, sessionUi?.taskId),
   );
@@ -3196,6 +3214,13 @@ function App() {
   );
   const [searchOpen, setSearchOpen] = useState(false);
   const [notice, setNotice] = useState("");
+  const changeCreativePlugin = (id, enabled) => {
+    const next = normalizeCreativePlugins({ ...creativePluginsRef.current, [id]: enabled });
+    creativePluginsRef.current = next;
+    setCreativePlugins(next);
+    try { localStorage.setItem(CREATIVE_PLUGINS_KEY, JSON.stringify(next)); }
+    catch { setNotice(tr("插件设置未能保存，仅在本次运行中生效。", "Plugin settings could not be saved. They apply only for this session.")); }
+  };
   const [completionNotice, setCompletionNotice] = useState(null);
   const [providerRecords, setProviders] = useState([]);
   const { account } = useAccount();
@@ -3233,6 +3258,41 @@ function App() {
 
   const activeTask = tasks.find((task) => task.id === activeTaskId) || null;
   const projects = useMemo(() => buildWorkspaceProjects(tasks), [tasks]);
+  const desktopPetContext = useRef(null);
+  const desktopPetDialogue = useRef(null);
+  desktopPetContext.current = (includeProjects, taskQuery, dialogueQuery) => {
+    if (dialogueQuery) {
+      if (!storageReady && window.desktop?.tasks) return { dialogue: { status: "history_not_ready" } };
+      desktopPetDialogue.current ||= createDesktopPetDialogueIndex();
+      return desktopPetDialogue.current.lookup(projects, dialogueQuery, activeTaskId).then(dialogue => ({ dialogue }));
+    }
+    if (taskQuery === "recent" || taskQuery === "completed") {
+      return { recentTasks: recentPetTaskSummaries(tasksRef.current, taskQuery) };
+    }
+    if (includeProjects) return {
+      // Only the existing project index, never task messages, results, or drafts.
+      projects: projects.filter(project => project.path).slice(0, 300).map(project => ({
+        path: project.path, name: project.name,
+        aliases: project.tasks.slice(-16).map(task => task.title),
+        knowledgeIds: isCreativePluginEnabled(creativePlugins, "understanding")
+          ? [...new Set(project.tasks.filter(task => task.knowledgeEnabled && task.knowledgeProjectId).map(task => task.knowledgeProjectId))].slice(0, 8)
+          : [],
+      })),
+    };
+    const selected = activeTask && getModel(providers, activeTask.providerId, activeTask.modelId);
+    const model = selected?.id && !selected.disabled ? selected : getAvailableModels(providers).find(item => !item.disabled);
+    return { model: model?.id ? { providerId: model.providerId, modelId: model.id } : null };
+  };
+  useEffect(() => {
+    const api = window.desktop?.desktopPet;
+    return api?.onContextRequest?.(({ requestId, projects: includeProjects, taskQuery, dialogueQuery }) => {
+      void Promise.resolve()
+        .then(() => desktopPetContext.current(includeProjects === true, taskQuery, dialogueQuery))
+        .catch(() => null)
+        .then(value => api.contextResult(requestId, value))
+        .catch(() => undefined);
+    });
+  }, []);
   const activeRunId = activeTaskId
     ? activeRunIdsByTask[activeTaskId] || null
     : null;
@@ -3546,17 +3606,27 @@ function App() {
   });
 
   useEffect(() => {
-    if (!window.desktop?.notifications?.onTaskRequested) {
-      return undefined;
-    }
-    return window.desktop.notifications.onTaskRequested(({ taskId, clarificationId }) => {
-      if (!tasksRef.current.some((task) => task.id === taskId)) return;
-      setActiveTaskId(taskId);
-      if (clarificationId) setClarificationFocus({ taskId, questionId: clarificationId, at: Date.now() });
-      writeSessionUi({ welcomeDismissed: true, taskId });
-      setWelcomeOpen(false);
-    });
+    return window.desktop?.notifications?.onTaskRequested?.(setDesktopTaskRequest);
   }, []);
+
+  useEffect(() => {
+    if (!desktopTaskRequest) return;
+    const { taskId, clarificationId, approvalId, assistantId, source } = desktopTaskRequest;
+    const taskExists = tasksRef.current.some(task => task.id === taskId);
+    if (!taskExists && !storageReady) return; // A reminder may arrive during task history hydration.
+    setDesktopTaskRequest(null);
+    if (!taskExists) return;
+    setActiveTaskId(taskId);
+    if (clarificationId || source === "desktop-pet") {
+      setClarificationFocus({ taskId, questionId: clarificationId, approvalId, assistantId, at: Date.now() });
+    }
+    if (source === "desktop-pet") {
+      setApplicationSettingsOpen(false);
+      setExternalControlOpen(false);
+    }
+    writeSessionUi({ welcomeDismissed: true, taskId });
+    setWelcomeOpen(false);
+  }, [desktopTaskRequest, storageReady]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -3613,6 +3683,9 @@ function App() {
   }, [activeTask?.projectId, providers, providersReady, tr]);
 
   const updateActiveTask = (patch) => {
+    if (activeRunId && patch.providerId && patch.modelId && taskModelChanged(runsRef.current.get(activeRunId), patch)) {
+      setNotice(tr("模型已选择。暂停后点继续，可用这个模型接着做。", "Model selected. Pause and resume to continue this turn with it."));
+    }
     const normalizedPatch =
       Object.prototype.hasOwnProperty.call(patch, "workspacePath")
         ? {
@@ -3707,6 +3780,7 @@ function App() {
       ? taskStore.getSnapshot().find((task) => task.id === request.taskId)
       : activeTask;
     if (!targetTask) return false;
+    if (request.force && [...runsRef.current.values()].some(run => run.taskId === targetTask.id && run.modelHandoff)) return false;
     if (!request.automaticRetryAttempt) automaticRetryQueue.current.cancel(targetTask.id);
     const targetRunEntry = [...runsRef.current.entries()].find(
       ([, run]) => run.taskId === targetTask.id,
@@ -3919,8 +3993,10 @@ function App() {
       taskId: targetTask.id,
       workspacePath: targetTask.workspacePath,
       assistantId,
+      providerId: selectedModel.providerId,
+      modelId: selectedModel.id,
       routeCounter: 0,
-      approvalMode: taskApprovalMode(targetTask.approvalMode),
+      approvalMode: taskApprovalMode(targetTask),
     });
     setRunningTaskIds((current) => new Set(current).add(targetTask.id));
     setActiveRunIdsByTask((current) => ({
@@ -3943,11 +4019,12 @@ function App() {
         ...(request.automaticRetryAttempt ? { automaticRetry: true } : {}),
         retry: Boolean(retryAssistantId || recoveryRunId),
         taskId: targetTask.id,
+        taskTitle: targetTask.title,
         assistantId,
         sourceUserId: userMessage.id,
         prompt: userMessage.content,
         workspacePath: targetTask.workspacePath,
-        knowledgeEnabled: targetTask.knowledgeEnabled === true,
+        knowledgeEnabled: isCreativePluginEnabled(creativePluginsRef.current, "understanding") && targetTask.knowledgeEnabled === true,
         knowledgeProjectId: targetTask.knowledgeProjectId || "",
         providerId: selectedModel.providerId,
         modelId: selectedModel.id,
@@ -3957,20 +4034,33 @@ function App() {
         taskContract: targetTask.taskContract,
         loopPolicy: targetTask.loopPolicy,
         executionMode: taskExecutionMode(targetTask.executionMode),
-        approvalMode: taskApprovalMode(targetTask.approvalMode),
+        approvalMode: taskApprovalMode(targetTask),
         builderLimit: normalizeBuilderCount(targetTask.builderLimit, null),
         professionalRoles: targetTask.professionalRoles,
         language,
-        messages: [
-          ...targetTask.messages.filter(
+        messages: (() => {
+          const pendingSteering = targetTask.messages.filter(
             (message) =>
+              message.role === "user" &&
+              message.steeringStatus === "pending" &&
               !message.queued &&
               !message.supersededByRetryId &&
-              message.id !== userMessage.id &&
-              message.id !== retryAssistantId,
-          ),
-          userMessage,
-        ],
+              message.id !== userMessage.id,
+          );
+          const pendingIds = new Set(pendingSteering.map((message) => message.id));
+          return [
+            ...targetTask.messages.filter(
+              (message) =>
+                !message.queued &&
+                !message.supersededByRetryId &&
+                message.id !== userMessage.id &&
+                message.id !== retryAssistantId &&
+                !pendingIds.has(message.id),
+            ),
+            userMessage,
+            ...pendingSteering,
+          ];
+        })(),
       }))
       .then((result) => {
         terminalResult = result;
@@ -4116,7 +4206,8 @@ function App() {
         if (!delivered) setNotice(tr("Harness 运行失败", "Harness run failed"));
       })
       .finally(() => {
-        const autoRetryCancelled = runsRef.current.get(runId)?.autoRetryCancelled;
+        const endedRun = runsRef.current.get(runId);
+        const autoRetryCancelled = endedRun?.autoRetryCancelled;
         runsRef.current.delete(runId);
         const replacementRunActive = hasRendererTaskRun(
           runsRef.current,
@@ -4145,7 +4236,7 @@ function App() {
           else delete next[targetTask.id];
           return next;
         });
-        if (replacementRunActive) return;
+        if (replacementRunActive || endedRun?.modelHandoff) return;
         const currentTasks = taskStore.getSnapshot();
         const previousAttempts = request.automaticRetryAttempt || 0;
         const settings = autoRetrySettings.current;
@@ -4244,6 +4335,22 @@ function App() {
 
   const resumeActiveRun = async () => {
     if (!activeRunId || !window.desktop?.harness?.resume) return false;
+    const run = runsRef.current.get(activeRunId);
+    if (run?.modelHandoff) return false;
+    const task = taskStore.getSnapshot().find(item => item.id === run?.taskId);
+    if (task && taskModelChanged(run, task)) {
+      const model = getModel(providers, task.providerId, task.modelId);
+      if (model.disabled || model.providerId !== task.providerId || model.id !== task.modelId) {
+        setNotice(tr("所选模型不可用，任务仍保持暂停。", "The selected model is unavailable. The task stays paused."));
+        return false;
+      }
+      const message = task.messages.find(item => item.id === run.assistantId);
+      if (!message) return false;
+      const handoff = { runId: activeRunId, providerId: model.providerId, modelId: model.id };
+      run.modelHandoff = true;
+      try { return await retryMessage(message, null, handoff); }
+      finally { run.modelHandoff = false; }
+    }
     try {
       const accepted = await window.desktop.harness.resume(activeRunId);
       if (!accepted) throw new Error("Run is no longer active.");
@@ -4283,13 +4390,13 @@ function App() {
     }
   };
 
-  const retryMessage = async (assistantMessage, automaticEntry = null) => {
+  const retryMessage = async (assistantMessage, automaticEntry = null, modelHandoff = null) => {
     const task = taskStore.getSnapshot().find((candidate) =>
       candidate.messages.some(
         (message) => message.id === assistantMessage.id,
       ),
     );
-    const stoppedNoticeResume = !automaticEntry && isStoppedRunNotice(assistantMessage);
+    const stoppedNoticeResume = !automaticEntry && !modelHandoff && isStoppedRunNotice(assistantMessage);
     const canResumeStoppedNotice = () => currentStoppedRun(taskStore.getSnapshot().find(item => item.id === task?.id)?.messages)?.id === assistantMessage.id;
     const explainStoppedResumeUnavailable = () => setNotice(tr(
       '这条停止记录已不是当前轮次，无法从旧检查点恢复。执行记录仍保留。',
@@ -4307,6 +4414,12 @@ function App() {
           !canResumeAutomatically(currentTask, automaticEntry)) return false;
       const model = getModel(providers, currentTask.providerId, currentTask.modelId);
       return !model.disabled && model.providerId === automaticEntry.resolvedProviderId && model.id === automaticEntry.resolvedModelId;
+    };
+    const canSwitchModels = () => {
+      const current = taskStore.getSnapshot().find(item => item.id === task?.id);
+      return current?.providerId === modelHandoff.providerId && current?.modelId === modelHandoff.modelId &&
+        current.workspacePath === task.workspacePath && current.messages.some(item => item.id === assistantMessage.id &&
+          !item.supersededByRetryId && !item.anchorRestoredAt && !item.replyDelivered && item.status !== 'completed');
     };
     if (automaticEntry && !canStartAutomatically()) return false;
     if (task && !automaticEntry) automaticRetryQueue.current.cancel(task.id);
@@ -4355,10 +4468,11 @@ function App() {
         ? () => window.desktop.harness.activeRuns()
         : undefined,
       interruptRun: window.desktop?.harness?.interrupt
-        ? (runId) => window.desktop.harness.interrupt(runId)
+        ? (runId) => window.desktop.harness.interrupt(runId, modelHandoff && { providerId: modelHandoff.providerId, modelId: modelHandoff.modelId })
         : undefined,
-      interruptActive: !automaticEntry && Boolean(assistantMessage.recoverable),
-      canProceed: automaticEntry ? canStartAutomatically : stoppedNoticeResume ? canResumeStoppedNotice : undefined,
+      interruptActive: !automaticEntry && Boolean(modelHandoff || assistantMessage.recoverable),
+      expectedRunId: modelHandoff?.runId,
+      canProceed: modelHandoff ? canSwitchModels : automaticEntry ? canStartAutomatically : stoppedNoticeResume ? canResumeStoppedNotice : undefined,
       onReady: () => {
         // Electron has confirmed that this task is idle. Clear renderer-only
         // flags before creating the replacement run.
@@ -4402,10 +4516,15 @@ function App() {
     if (retryResult.started) {
       setNotice(automaticEntry
         ? tr("自动续跑（{attempt}/{limit}）：从上次检查点继续", "Auto-retry ({attempt}/{limit}): resuming from the last checkpoint", automaticEntry)
-        : tr("已接续本轮任务，将核对现有文件并完成剩余工作", "Continuing this turn: checking existing files and finishing the remaining work"));
+        : modelHandoff ? tr("已切换到所选模型，从检查点继续", "Switched to the selected model; continuing from the checkpoint")
+          : tr("已接续本轮任务，将核对现有文件并完成剩余工作", "Continuing this turn: checking existing files and finishing the remaining work"));
       return true;
     }
     if (automaticEntry) return false; // The existing failure and manual retry remain available.
+    if (modelHandoff && ['model-switch-not-paused', 'cancelled'].includes(retryResult.reason)) {
+      setNotice(tr("暂未切换模型。请确认任务已暂停、当前请求已接收完成，并先处理等待中的问题或审批。", "Model not switched. Check that the task is paused, the in-flight request has finished, and any pending questions or approvals are resolved."));
+      return false;
+    }
     if (stoppedNoticeResume && retryResult.reason === 'cancelled') {
       explainStoppedResumeUnavailable();
       return false;
@@ -4789,10 +4908,10 @@ function App() {
             onNewTask={requestNewTask}
             onRenameTask={renameTaskById}
             onDeleteTask={deleteTask}
-            onToggleKnowledge={(taskId) => {
+            onToggleKnowledge={projectKnowledgeEnabled ? (taskId) => {
               setTasks((current) => current.map((task) => task.id === taskId ? { ...task, knowledgeEnabled: !task.knowledgeEnabled } : task));
               setNotice(tr("已修改本任务项目知识开关，下次运行生效；不会自动注入知识。", "Task knowledge setting updated for the next run. No knowledge is automatically injected."));
-            }}
+            } : undefined}
             onNotice={setNotice}
             runningTaskIds={runningTaskIds}
             searchOpen={searchOpen}
@@ -4820,6 +4939,7 @@ function App() {
           {activeTask ? (
             <TaskWorkspace
               task={activeTask}
+              creativePlugins={creativePlugins}
               roleCreationRequest={roleCreationRequest}
               onRoleCreationConsumed={() => setRoleCreationRequest(null)}
               providers={providers}
@@ -4878,6 +4998,7 @@ function App() {
       {!welcomeOpen && newTaskOpen && (
         <NewTaskModal
           providers={providers}
+          showProjectKnowledge={projectKnowledgeEnabled}
           projects={projects}
           initialProjectId={newTaskProjectId}
           onClose={() => setNewTaskOpen(false)}
@@ -4888,6 +5009,8 @@ function App() {
       {applicationSettingsOpen && (
         <ApplicationSettingsModal
           task={activeTask}
+          creativePlugins={creativePlugins}
+          onCreativePluginChange={changeCreativePlugin}
           automaticRetry={automaticRetry}
           onAutomaticRetryChange={changeAutomaticRetry}
           onUpdateTask={updateActiveTask}

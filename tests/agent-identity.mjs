@@ -5,7 +5,7 @@ import { teamDisplayInfo, teamRecipients } from '../shared/team-chat.js';
 import { buildOfficeModel } from '../src/office/office-model.js';
 import { activityActor } from '../src/conversation/route-activity-model.js';
 import { isBrowserConsoleShortcut } from '../shared/browser-shortcuts.js';
-const expected = { main: ['阿珀', 'AporiaX'], explore: ['探奇', 'Scout'], review: ['察微', 'Sentry'], verify: ['验准', 'Checko'], builder: ['搭匠', 'Forge'], curator: ['知序', 'Index'] };
+const expected = { main: ['AporiaX', 'AporiaX'], explore: ['探奇', 'Scout'], review: ['察微', 'Sentry'], verify: ['验准', 'Checko'], builder: ['搭匠', 'Forge'], curator: ['知序', 'Index'] };
 const settings = defaultRoleSettings();
 const legacy = { explore: '探索', review: '审查', verify: '验证', builder: 'Builder', curator: '知识整理' };
 for (const profile of settings.profiles) profile.name = legacy[profile.id];
@@ -21,7 +21,7 @@ for (const [id, names] of Object.entries(expected)) {
   for (const [index, language] of ['zh-CN', 'en'].entries()) {
     assert.equal(agentName(id, language), names[index]);
     assert.equal(agentDisplayName({ id, name: legacy[id] || 'AporiaX · 主管' }, language), names[index]);
-    assert.equal(activityActor(id === 'main' ? {} : { actor: 'subagent', agentId: `${id}-1`, role: id, profileName: legacy[id] }, language), id === 'main' ? 'AporiaX' : names[index], 'Witness uses the product name without renaming the office identity');
+    assert.equal(activityActor(id === 'main' ? {} : { actor: 'subagent', agentId: `${id}-1`, role: id, profileName: legacy[id] }, language), names[index], 'Witness uses the same display name as the office');
     const model = buildOfficeModel({ task: { id: 'demo', messages: [] }, settings, language });
     const agent = model.roster.find(role => role.role === id);
     assert.equal(agent.name, names[index]);

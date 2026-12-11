@@ -4,7 +4,7 @@ import { taskApprovalMode } from '../state/approval-mode.js';
 import { taskExecutionMode } from '../state/execution-mode.js';
 import { GlobalFilePermissionsPanel } from './GlobalFilePermissionsPanel.jsx';
 import { useTaskApprovalChoice } from './ApproveAllWarning.jsx';
-import { APPROVE_ALL_MODE } from '../../shared/approval-modes.js';
+import { taskApprovalHelp, taskApprovalOptions } from './task-approval-copy.js';
 import './permissions-settings.css';
 
 function PermissionChoices({ id, label, value, disabled, options, onChange }) {
@@ -16,16 +16,10 @@ function PermissionChoices({ id, label, value, disabled, options, onChange }) {
 export function PermissionsSettings({ task, onUpdateTask, sandboxStatus, sandboxPreparing, onPrepareSandbox }) {
   const { tr } = useI18n();
   const [error, setError] = useState('');
-  const approval = taskApprovalMode(task?.approvalMode);
+  const approval = taskApprovalMode(task);
   const { selectApproval, warning } = useTaskApprovalChoice(task, approval, onUpdateTask);
   const execution = taskExecutionMode(task?.executionMode);
-  const approvalHelp = approval === APPROVE_ALL_MODE
-    ? tr('常规操作自动执行；需额外授权时跳过，并在 Witness 说明。', 'Ordinary actions run automatically; protected actions are skipped with a reason in Witness.')
-    : approval === 'full-auto'
-    ? tr('常规操作自动执行；需额外授权时询问。', 'Ordinary actions run automatically; protected actions prompt for approval.')
-    : approval === 'smart-auto'
-      ? tr('已识别的低风险操作自动执行，其他操作请求确认。', 'Recognized low-risk actions run automatically; other actions request confirmation.')
-      : tr('需要审批的操作逐次请求确认。', 'Actions requiring approval request confirmation each time.');
+  const approvalHelp = taskApprovalHelp(approval, tr);
   const executionHelp = execution === 'direct'
     ? tr('直接修改真实工作区，不创建临时副本。', 'Works directly in the real workspace without a temporary copy.')
     : execution === 'safe'
@@ -47,7 +41,7 @@ export function PermissionsSettings({ task, onUpdateTask, sandboxStatus, sandbox
       <div className="permission-setting-row">
         <div><strong>{tr('操作审批', 'Action approvals')}</strong><p>{task ? approvalHelp : tr('未选择任务', 'No task selected')}</p></div>
         <PermissionChoices id="permission-approval" label={tr('操作审批', 'Action approvals')} value={approval} disabled={!task} onChange={selectApproval}
-          options={[[ APPROVE_ALL_MODE, tr('一律通过', 'Always allow') ], [ 'full-auto', tr('自动执行', 'Automatic') ], [ 'smart-auto', tr('智能确认', 'Smart') ], [ 'manual', tr('逐次确认', 'Each time') ]]} />
+          options={taskApprovalOptions(tr).map(({ value, label }) => [value, label])} />
       </div>
       <div className="permission-setting-row">
         <div><strong>{tr('执行环境', 'Execution environment')}</strong><p>{task ? executionHelp : tr('未选择任务', 'No task selected')}</p></div>

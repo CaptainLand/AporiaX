@@ -74,10 +74,10 @@ export function WorkbenchContent({
             <MessagesSquare size={20} strokeWidth={1.6} />
             {tr("临时聊天", "Temporary chat")}
           </button>
-          <button type="button" className="workbench-empty-card" onClick={() => workbench.open("route")}>
+          {workbench.isViewEnabled?.("route") !== false && <button type="button" className="workbench-empty-card" onClick={() => workbench.open("route")}>
             <GitCompare size={20} strokeWidth={1.6} />
             {tr("变更", "Changes")}
-          </button>
+          </button>}
           <button type="button" className="workbench-empty-card" onClick={() => workbench.create("browser")}>
             <Globe size={20} strokeWidth={1.6} />
             {tr("浏览器", "Browser")}
@@ -86,10 +86,10 @@ export function WorkbenchContent({
             <TerminalSquare size={20} strokeWidth={1.6} />
             {tr("终端", "Terminal")}
           </button>
-          <button type="button" className="workbench-empty-card" onClick={openFile}>
+          {workbench.isViewEnabled?.("workspace") !== false && <button type="button" className="workbench-empty-card" onClick={openFile}>
             <FileText size={20} strokeWidth={1.6} />
             {tr("文件", "File")}
-          </button>
+          </button>}
           <button type="button" className="workbench-empty-card" onClick={() => workbench.open("git")}>
             <GitBranch size={20} strokeWidth={1.6} /> Git
           </button>

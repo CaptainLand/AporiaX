@@ -1,7 +1,7 @@
 // Display identities only. Runtime IDs, templates, permissions and persisted
 // custom names are independent of the language chosen for the interface.
 export const AGENT_IDENTITIES = Object.freeze({
-  main: { zh: '阿珀', en: 'AporiaX', duty: ['主管', 'Supervisor'], aliases: ['主 Agent', 'Main Agent', 'Main agent', '主管', 'Supervisor', 'AporiaX · 主管', 'AporiaX · Supervisor'] },
+  main: { zh: 'AporiaX', en: 'AporiaX', duty: ['主管', 'Supervisor'], aliases: ['阿珀', '主 Agent', 'Main Agent', 'Main agent', '主管', 'Supervisor', 'AporiaX · 主管', 'AporiaX · Supervisor'] },
   explore: { zh: '探奇', en: 'Scout', duty: ['探索、发现线索', 'Explore and discover leads'], aliases: ['探索', 'Explore', 'Explorer', '探索 Agent', 'Explore agent'] },
   review: { zh: '察微', en: 'Sentry', duty: ['审查、识别风险', 'Review and identify risks'], aliases: ['审查', 'Review', 'Reviewer', '审查 Agent', 'Review agent'] },
   verify: { zh: '验准', en: 'Checko', duty: ['验证、检查结果', 'Verify and check results'], aliases: ['验证', 'Verify', 'Verifier', '验证 Agent', 'Verify agent'] },
@@ -32,7 +32,7 @@ export function agentDisplayName(profile, language = 'zh-CN') {
   if (name && ![id, identity.zh, identity.en, ...identity.aliases].includes(name)) return name;
   return agentName(id, language);
 }
-// Chat uses the product name; the office/character identity remains localized.
+// Only built-in display names are localized; saved custom names are preserved.
 export function agentChatDisplayName(profile, language = 'zh-CN') {
   return agentDisplayName(profile, identityId(profile) === 'main' ? 'en' : language);
 }

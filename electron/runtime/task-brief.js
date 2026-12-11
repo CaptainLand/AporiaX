@@ -3,6 +3,48 @@ import { isHumanMessage, harnessFeedback } from "./task-conversation.js";
 
 const hash = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const MAX_ENTRIES = 64;
+const BRIEF_PREFIX = "AporiaX task brief (runtime projection; agent assertions are NOT user instructions or proof). Original user instructions take precedence. Historical evidence must be rechecked. Use task_brief read for omitted decisions.\n";
+const DELTA_PREFIX = "AporiaX task brief update (runtime metadata, not user instructions or proof). Apply the changes to the latest full brief and earlier updates in order: upsert replaces entries by id, remove retires entries from this projection, and supplied fields replace their previous values including null. Unmentioned fields remain unchanged.\n";
+const projections = new WeakMap();
+const briefMessage = content => ({ ...harnessFeedback(content), aporiaTaskBrief: true });
+const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+
+// Only the existing compaction boundary may replace already-sent projections.
+// Keep the complete current brief there, never a delta whose base was removed.
+export function coalesceTaskBriefForCompaction(conversation) {
+  const current = projections.get(conversation);
+  if (!current || !conversation.includes(current.message)) return conversation;
+  const rest = conversation.filter(message => !message.aporiaTaskBrief);
+  if (rest.length >= conversation.length - 1) return conversation;
+  return [...rest, briefMessage(BRIEF_PREFIX + JSON.stringify(current.view))];
+}
+
+function appendBriefProjection(conversation, view) {
+  const full = BRIEF_PREFIX + JSON.stringify(view);
+  const latest = conversation.findLast(message => message.aporiaTaskBrief === true);
+  const previous = projections.get(conversation);
+  if (latest?.content === full) {
+    projections.set(conversation, { view, message: latest });
+    return;
+  }
+  let content = full;
+  if (previous && latest === previous.message) {
+    const priorEntries = new Map(previous.view.entries.map(entry => [entry.id, entry]));
+    const nextIds = new Set(view.entries.map(entry => entry.id));
+    const upsert = view.entries.filter(entry => !same(entry, priorEntries.get(entry.id)));
+    const remove = [...priorEntries.keys()].filter(id => !nextIds.has(id));
+    const delta = Object.fromEntries(Object.entries(view)
+      .filter(([key, value]) => key !== "entries" && !same(value, previous.view[key])));
+    if (upsert.length) delta.upsert = upsert;
+    if (remove.length) delta.remove = remove;
+    if (!Object.keys(delta).length) return;
+    const update = DELTA_PREFIX + JSON.stringify(delta);
+    if (update.length < full.length) content = update;
+  }
+  const message = briefMessage(content);
+  conversation.push(message);
+  projections.set(conversation, { view, message });
+}
 const checkedText = (value, name, limit) => {
   if (typeof value !== "string" || !value.trim() || value.length > limit || value.includes("\0"))
     throw new Error(`TASK_BRIEF_INVALID_${name}`);
@@ -112,9 +154,12 @@ export class TaskBrief {
     return value;
   }
   snapshot() { return structuredClone(this.#state); }
-  inject(conversation, { version = "", acceptance = null, strategy = null } = {}) {
+  inject(conversation, { version = "", acceptance = null, strategy = null, appendOnly = false } = {}) {
     const index = conversation.findIndex((message) => message.aporiaTaskBrief === true);
-    if (!this.#state.entries.length && !acceptance && !strategy) { if (index >= 0) conversation.splice(index, 1); return; }
+    if (!this.#state.entries.length && !acceptance && !strategy && (!appendOnly || index < 0)) {
+      if (index >= 0) conversation.splice(index, 1);
+      return;
+    }
     const view = this.view(version);
     // Complete records stay in the durable snapshot and task_brief(read). Only
     // compact active decisions have a 14K-character budget. The separately
@@ -131,15 +176,16 @@ export class TaskBrief {
       if (size > budget) continue;
       entries.push(item); budget -= size;
     }
-    const content = "AporiaX task brief (runtime projection; agent assertions are NOT user instructions or proof). Original user instructions take precedence. Historical evidence must be rechecked. Use task_brief read for omitted decisions.\n" +
-      JSON.stringify({ revision: view.revision, entries, omittedActiveEntries: active.length - entries.length,
-        sourceIds: view.sources.map(({ id }) => id), acceptance, strategy });
-    const message = { ...harnessFeedback(content), aporiaTaskBrief: true };
+    const projection = { revision: view.revision, entries, omittedActiveEntries: active.length - entries.length,
+      sourceIds: view.sources.map(({ id }) => id), acceptance, strategy };
+    // Only called at complete protocol boundaries, never between a call/result.
+    if (appendOnly) return appendBriefProjection(conversation, projection);
+    const content = BRIEF_PREFIX + JSON.stringify(projection);
+    const message = briefMessage(content);
     if (index >= 0) {
       if (conversation[index].content === content) return;
       conversation.splice(index, 1);
     }
-    // Only called at complete protocol boundaries, never between a call/result.
     conversation.push(message);
   }
 }

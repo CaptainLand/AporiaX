@@ -54,6 +54,11 @@ export async function rememberCloudQuotaPause(state, quota) {
   }
   await persist(state);
 }
+export async function rememberLoopUsageAccounted(state) {
+  if (!state || state.identity.usageAccounted) return;
+  state.identity.usageAccounted = true;
+  if (state.result || state.identity.status === "received") await persist(state);
+}
 export function reconcileError(state, reason) {
   const error = new Error(`Aporia Cloud 原请求结果需要核对（${state.identity.serverRequestId || state.identity.clientRequestId}）：${reason}。已保留请求身份，未自动发起第二次付费生成。`);
   return Object.assign(error, { code: "CLOUD_REQUEST_RECONCILIATION_REQUIRED", retryable: false, safeToRepair: false,

@@ -23,6 +23,7 @@ const safeStorage = {
 };
 const instances = [];
 let sequence = 0;
+const transportFailure = code => new TypeError('fetch failed', { cause: Object.assign(new Error('fixture transport failure'), { code }) });
 function fixture(options = {}) {
   const f = { urls: [], requests: [], now: Date.now(), directory: join(root, `case-${sequence++}`), ...options };
   f.fetchImpl = async (url, init = {}) => {
@@ -60,6 +61,10 @@ function fixture(options = {}) {
       { slug: 'hidden-model', visibility: 'hidden' }, { slug: 'unknown-effort', display_name: 'No fabricated capability', visibility: 'list' },
     ] });
     if (url === `${CHATGPT_RESOURCE}/responses`) {
+      if (f.transportFaults?.length) throw transportFailure(f.transportFaults.shift());
+      if (f.lateTransportFault) return new Response(new ReadableStream({
+        start(controller) { controller.error(transportFailure(f.lateTransportFault)); },
+      }), { headers: { 'content-type': 'text/event-stream' } });
       if (f.responseError) return Response.json({ error: { code: 'subscription_sharing_usage_limit_exceeded', message: 'fixture' } }, { status: 429 });
       const body = JSON.parse(init.body);
       assert.equal(new Headers(init.headers).get('authorization'), f.now >= f.startedAt + 3600_000 ? 'Bearer fixture-access-refreshed' : 'Bearer fixture-access');
@@ -132,6 +137,42 @@ try {
   assert.match(answer.message.content, /fixture complete/);
   assert.deepEqual((await f.service.status()).verifiedModelIds, ['fixture-model']);
   assert.equal(answer.cloudQuotaSnapshot, undefined);
+  const responseRequests = () => f.requests.filter(r => r.url.endsWith('/responses')).length;
+  const connectTimeout = 'UND_ERR_CONNECT_TIMEOUT';
+  const events = [];
+  let count = responseRequests();
+  f.transportFaults = [connectTimeout];
+  answer = await callModelProvider({ provider, body, onEvent: event => events.push(event) });
+  assert.match(answer.message.content, /fixture complete/);
+  assert.equal(responseRequests(), count + 2, 'a pre-connect failure permits one retry within the same model request');
+  assert.deepEqual(events.filter(event => event.type === 'response.attempt.completed').map(event =>
+    [event.attempt, event.status, event.transportCode, event.requestNeverConnected]), [
+    [1, 'failed', connectTimeout, true], [2, 'completed', undefined, undefined],
+  ]);
+  assert.equal(events.filter(event => event.type === 'response.retry').length, 1);
+
+  for (const [faults, expectedRequests, maxAttempts] of [
+    [[connectTimeout, connectTimeout], 2, undefined], [['ECONNRESET'], 1, undefined],
+    [[connectTimeout], 1, 1],
+  ]) {
+    f.transportFaults = [...faults];
+    count = responseRequests();
+    await assert.rejects(callModelProvider({ provider, body, maxAttempts }), error => {
+      assert.equal(error.code, faults[0]);
+      assert.equal(error.noAutomaticRetry, true);
+      return true;
+    });
+    assert.equal(responseRequests(), count + expectedRequests);
+  }
+  f.lateTransportFault = connectTimeout;
+  count = responseRequests();
+  await assert.rejects(callModelProvider({ provider, body }), error => {
+    assert.notEqual(error.requestNeverConnected, true);
+    assert.equal(error.noAutomaticRetry, true);
+    return true;
+  });
+  assert.equal(responseRequests(), count + 1, 'receiving response headers rules out a fresh dispatch');
+  f.lateTransportFault = null;
   f.toolResponse = true;
   answer = await callModelProvider({ provider, body });
   assert.equal(answer.message.tool_calls[0].function.name, 'read_file');

@@ -2,6 +2,7 @@ import {
   createHarnessEventBus,
   getDefaultHarnessEventBus,
 } from "./harness/event-bus.js";
+import { runtimeEventBus } from "./runtime/durable-run.js";
 import {
   agentBudgetAllowsTool,
   currentAgentBudget,
@@ -291,7 +292,7 @@ export function createEventEmitter(onEvent, options = {}) {
     enforceAgentBudgetEvent(event);
     const enriched = bus.emit(event);
     const sharedBus = getDefaultHarnessEventBus();
-    if (enriched && options.forwardShared !== false && sharedBus && sharedBus !== bus) {
+    if (enriched && options.forwardShared !== false && sharedBus && sharedBus !== bus && sharedBus !== runtimeEventBus()) {
       const {
         sequence: runtimeSequence,
         timestamp: runtimeTimestamp,

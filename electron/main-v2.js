@@ -11,6 +11,7 @@ import { registerBlobScheme } from "./blob-protocol.js";
 registerBlobScheme();
 import "./account/register-desktop-account-ipc.js";
 import { installDesktopBackground } from "./desktop-background.js";
+import { installDesktopPet } from "./desktop-pet/index.js";
 import { installAppUpdate } from "./app-update.js";
 import { approvalToastApprovalId, closeApprovalToast, showApprovalToast, showClarificationToast, closeClarificationToast } from "./approval-toast.js";
 import { createHarnessKernel } from "./harness/kernel.js";
@@ -78,6 +79,7 @@ installAppUpdate({
 });
 const activeRunMetadata = new Map();
 let kernel = null;
+let desktopPet = null;
 
 function nativeToolDescriptors() {
   return TOOL_DEFINITIONS.map((definition) => {
@@ -266,6 +268,7 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
   if (channel !== "harness:run") return nativeHandle(channel, listener);
   return nativeHandle(channel, async (event, request) => {
     assertTrustedIpcSender(event);
+    const clientId = String(event.sender.id);
     const roleDefaults = (await roleSettingsStore(app.getPath('userData'))).snapshot();
     const settings = effectiveRoleSettings(roleDefaults, { ...request?.professionalRoles,
       builderLimit: request?.professionalRoles?.builderLimit ?? request?.builderLimit ?? roleDefaults.builderLimit });
@@ -279,6 +282,8 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
         workspacePath,
         taskId: request?.taskId || null,
         assistantId: request?.assistantId || null,
+        taskTitle: request?.taskTitle,
+        goal: request?.prompt,
       });
     }
     try {
@@ -286,6 +291,12 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
       return await runWithAgentBudget(budget, {}, () =>
         listener(event, preparedRequest),
       );
+    } catch (error) {
+      if (runId && !kernel?.taskRuntime?.getActiveRun(runId)) {
+        desktopPet?.noticeResult({ runId, taskId: request?.taskId, clientId,
+          result: { status: "failed", replyDelivered: false } });
+      }
+      throw error;
     } finally {
       activeRunMetadata.delete(runId);
       desktopBackground.runFinished(runId);
@@ -303,6 +314,15 @@ kernel = createHarnessKernel({
   taskRuntime: desktopMain.harnessTaskRuntime,
 });
 setDefaultHarnessEventBus(kernel.events);
+desktopPet = installDesktopPet({
+  runtime: desktopMain.harnessTaskRuntime, events: kernel.events,
+  getWindowAppearance: desktopMain.getDesktopWindowAppearance,
+  getMainWindow: desktopMain.getDesktopMainWindow,
+  getRunMetadata: runId => activeRunMetadata.get(runId),
+  openTask: desktopMain.focusTask,
+  resolveProvider: desktopMain.resolveProvider,
+  knowledgeDirectory: desktopMain.getProjectUnderstandingDirectory,
+});
 desktopMain.setDesktopExternalRunSource(() => externalActivity.listRuns());
 desktopBackground.setRunSource(desktopRuns);
 desktopMain.harnessTaskRuntime.subscribeActiveRuns(() => desktopBackground.refresh());

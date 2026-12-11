@@ -89,16 +89,38 @@ function globSource(source) {
   return output;
 }
 
-export function pathMatchesGlobs(path, includeGlobs, excludeGlobs) {
-  const normalized = String(path || "").replace(/\\/g, "/");
-  const matches = glob => {
-    const pattern = String(glob).replaceAll('\\', '/');
-    return globExpression(pattern).test(pattern.includes('/') ? normalized : normalized.split('/').at(-1));
-  };
-  if (includeGlobs.length && !includeGlobs.some(matches)) {
-    return false;
+const GLOB_REGEX_CACHE = new Map();
+
+function cachedGlobMatcher(glob) {
+  const pattern = String(glob).replaceAll('\\', '/');
+  let entry = GLOB_REGEX_CACHE.get(pattern);
+  if (!entry) {
+    entry = { regex: globExpression(pattern), fullPath: pattern.includes('/') };
+    if (GLOB_REGEX_CACHE.size >= 512) GLOB_REGEX_CACHE.clear();
+    GLOB_REGEX_CACHE.set(pattern, entry);
   }
-  return !excludeGlobs.some((glob) => matches(glob.replace(/^!+/, "")));
+  return entry;
+}
+
+export function compileGlobMatcher(includeGlobs = [], excludeGlobs = []) {
+  if (!includeGlobs.length && !excludeGlobs.length) return () => true;
+  const includes = includeGlobs.map(cachedGlobMatcher);
+  const excludes = excludeGlobs.map((glob) => cachedGlobMatcher(String(glob).replace(/^!+/, "")));
+  return (path) => {
+    const normalized = String(path || "").replace(/\\/g, "/");
+    let base = null;
+    const test = (entry) => {
+      if (entry.fullPath) return entry.regex.test(normalized);
+      if (base === null) base = normalized.split('/').at(-1);
+      return entry.regex.test(base);
+    };
+    if (includes.length && !includes.some(test)) return false;
+    return !excludes.some(test);
+  };
+}
+
+export function pathMatchesGlobs(path, includeGlobs, excludeGlobs) {
+  return compileGlobMatcher(includeGlobs, excludeGlobs)(path);
 }
 
 function parseRipgrepText(value) {

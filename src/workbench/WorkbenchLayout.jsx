@@ -111,6 +111,7 @@ export function WorkbenchLayout({
   };
 
   const openOrBind = (kind) => {
+    if (workbench.isViewEnabled?.(kind === "file" ? "workspace" : kind) === false) return;
     if ((kind === "workspace" || kind === "understanding" || kind === "file") && !workbench.task.workspacePath) {
       onNeedWorkspace?.();
       return;
@@ -166,6 +167,7 @@ export function WorkbenchLayout({
         <WorkbenchTabs
           layout={layout}
           resources={resources}
+          isViewEnabled={workbench.isViewEnabled}
           onSelect={workbench.select}
           onClose={workbench.close}
           onReorder={workbench.reorder}

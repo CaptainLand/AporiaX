@@ -14,6 +14,7 @@ export function markToolPreflightFailure(error) {
 }
 export const withDurableRun = (context, fn) => storage.run(context, fn);
 export const runtimeRequestTrace = () => storage.getStore()?.requestTrace || {};
+export const runtimeEventBus = () => storage.getStore()?.getEventBus?.() || storage.getStore()?.eventBus || null;
 export const runtimeRunControl = () => storage.getStore()?.control || null;
 // Shared by async child workers, never by unrelated runs or accounts.
 export function runtimeRunState(key, initialize) {
@@ -38,14 +39,28 @@ export const runtimeEvidenceStore = () => storage.getStore()?.evidenceStore || n
 export async function saveRuntimeCheckpoint(checkpoint) {
   await storage.getStore()?.checkpoint?.(checkpoint);
 }
-export async function saveRuntimeContext(scopeId, state) {
+export async function saveRuntimeContext(scopeId, state, { optional = false } = {}) {
   const context = storage.getStore();
-  if (!context?.context) return;
-  const snapshot = context.compactSnapshots ? captureContext(state) : JSON.stringify(state);
+  if (!context?.context) return optional ? false : undefined;
   const previous = context.contextGate || Promise.resolve();
+  if (optional) {
+    const archive = previous.then(async () => {
+      try {
+        const snapshot = context.compactSnapshots ? captureContext(state) : JSON.stringify(state);
+        await context.context(scopeId, snapshot);
+        return true;
+      } catch { return false; } // A failed optional archive must not poison the main checkpoint queue.
+    });
+    context.contextGate = archive;
+    return archive;
+  }
+  const snapshot = context.compactSnapshots ? captureContext(state) : JSON.stringify(state);
   context.contextGate = previous.then(() => context.context(scopeId, snapshot));
   await context.contextGate;
 }
+export const archiveRuntimeContext = (scopeId, state) => saveRuntimeContext(scopeId, state, { optional: true });
+export const runtimeHasUnsettledMainOperations = () => storage.getStore()?.unresolved?.some(
+  operation => !operation.scope || operation.scope === 'main') === true;
 // Unknown tools, MCP calls and process tools are conservatively effectful.
 const READ_ONLY = new Set(["search_skills", "read_skill_resource", "read_file", "read_external_file", "list_directory", "search_text", "find_files", "git_status", "git_diff", "inspect_office_file", "browser_snapshot", "browser_screenshot", "read_process", "wait_process", "present_to_user", "read_conversation_history", "mcp_search_tools", "mcp_read_result", "task_brief", "replan_strategy"]);
 READ_ONLY.add('list_agent_roles');

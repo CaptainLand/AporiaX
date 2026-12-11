@@ -5,6 +5,8 @@ import { appearanceRequest, appearanceStore } from './appearance/runtime.js';
 import { effectiveRoleSettings } from '../shared/professional-roles.js';
 import { controlWorker } from './runtime/worker-controls.js';
 import { loadTaskContinuation } from './runtime/retry-continuation.js';
+import { createProviderKeyReader } from './runtime/provider-key-rotation.js';
+import { atomicWriteFile, serializeStorage } from './storage/atomic-file.js';
 import {
   BrowserWindow,
   Menu,
@@ -45,7 +47,6 @@ import {
   readFile,
   realpath,
   rm,
-  writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -78,6 +79,7 @@ import {
   prepareSandbox,
 } from "./sandbox-runtime.js";
 import { createHarnessTaskRuntime } from "./harness/task-runtime.js";
+import { maintainRunJournalStore } from "./run-store.js";
 import { monitorTaskEnvironment } from "./runtime/environment-monitor.js";
 import { createProjectUnderstandingStore } from "./project-understanding.js";
 import { createKnowledgeWorkspace } from "./knowledge-projects.js";
@@ -104,6 +106,7 @@ configureTrustedIpc({ getWindow: () => mainWindow, expectedUrl: applicationUrl, 
 const workbench = registerWorkbench(() => mainWindow);
 let completionFlashTimer = null;
 let currentWindowTheme = "light";
+let currentWindowAppearance = "light";
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (hasSingleInstanceLock && process.argv.includes("--capture-next-model-response")) {
   configureModelResponseDiagnostics({ dataDirectory: () => app.getPath("userData"), requests: 1 });
@@ -218,7 +221,7 @@ function getTaskHistoryStore() {
   return taskHistoryStore;
 }
 
-function getProjectUnderstandingDirectory() {
+export function getProjectUnderstandingDirectory() {
   return join(app.getPath("userData"), "project-understanding");
 }
 
@@ -242,7 +245,11 @@ async function openProjectUnderstanding(workspacePath, knowledgeProjectId = "leg
   });
 }
 
-async function readStoredProviders() {
+function readStoredProviders() {
+  return serializeStorage(getProviderStorePath(), readStoredProvidersUnlocked);
+}
+
+async function readStoredProvidersUnlocked() {
   try {
     const store = JSON.parse(
       await readFile(getProviderStorePath(), "utf8"),
@@ -290,8 +297,7 @@ async function writeStoredProviders(providers) {
   if (Buffer.byteLength(serialized, "utf8") > 2_000_000) {
     throw new Error("Provider configuration exceeds the storage limit.");
   }
-  await mkdir(dirname(getProviderStorePath()), { recursive: true });
-  await writeFile(getProviderStorePath(), serialized, "utf8");
+  await atomicWriteFile(getProviderStorePath(), serialized);
 }
 
 async function loadProviderRecords() {
@@ -344,7 +350,7 @@ function publicAporiaCloudProvider() {
   );
 }
 
-async function resolveProvider(providerId) {
+export async function resolveProvider(providerId) {
   if (providerId === PERSONAL_CHATGPT_PROVIDER_ID) return getPersonalChatGPT().resolveProvider();
   if (providerId === APORIA_CLOUD_PROVIDER_ID) {
     const account = getDesktopAccountRuntime();
@@ -371,18 +377,22 @@ async function resolveProvider(providerId) {
   if (!selected) {
     throw new Error("尚未配置模型 API，请先添加一个 Provider，或登录 Aporia Account 使用 Aporia Cloud。");
   }
-  return {
-    ...publicProviderSummary(selected),
-    apiKey: decryptProviderKey(selected),
-  };
+  const provider = publicProviderSummary(selected);
+  return { ...provider, readApiKey: createProviderKeyReader(provider, {
+    loadProviders: loadProviderRecords, decryptKey: decryptProviderKey,
+  }) };
 }
 
-async function saveProvider(input) {
+function saveProvider(input) {
+  return serializeStorage(getProviderStorePath(), () => saveProviderUnlocked(input));
+}
+
+async function saveProviderUnlocked(input) {
   if (input?.id === PERSONAL_CHATGPT_PROVIDER_ID || input?.kind === 'chatgpt-personal' || input?.source === 'chatgpt-personal') throw new Error('个人 ChatGPT 仅通过官方账号授权管理，不能作为 API Provider 修改。');
   if (input?.id === APORIA_CLOUD_PROVIDER_ID || input?.kind === "aporia-cloud") {
     throw new Error("Aporia Cloud 由 Aporia Account 管理，不能作为自定义 Provider 修改。");
   }
-  const storedProviders = await readStoredProviders();
+  const storedProviders = await readStoredProvidersUnlocked();
   const existing = storedProviders.find(
     (provider) => provider.id === input?.id,
   );
@@ -418,7 +428,7 @@ async function saveProvider(input) {
   return publicProviderSummary(nextRecord);
 }
 
-async function disableProviderNativeVision(providerId, modelId) {
+function disableProviderNativeVision(providerId, modelId) {
   if (
     !providerId ||
     !modelId ||
@@ -426,29 +436,33 @@ async function disableProviderNativeVision(providerId, modelId) {
   ) {
     return false;
   }
-  const storedProviders = await readStoredProviders();
-  const existing = storedProviders.find(
-    (provider) => provider.id === providerId,
-  );
-  if (!existing) return false;
-  const models = (existing.models || []).map((model) =>
-    String(model?.id || "") === String(modelId)
-      ? { ...model, imageInput: "text" }
-      : model,
-  );
-  await saveProvider({
-    id: existing.id,
-    name: existing.name,
-    baseUrl: existing.baseUrl,
-    models,
+  return serializeStorage(getProviderStorePath(), async () => {
+    const storedProviders = await readStoredProvidersUnlocked();
+    const existing = storedProviders.find((provider) => provider.id === providerId);
+    if (!existing) return false;
+    const models = (existing.models || []).map((model) =>
+      String(model?.id || "") === String(modelId)
+        ? { ...model, imageInput: "text" }
+        : model,
+    );
+    await saveProviderUnlocked({
+      id: existing.id,
+      name: existing.name,
+      baseUrl: existing.baseUrl,
+      models,
+    });
+    return true;
   });
-  return true;
 }
 
-async function removeProvider(providerId) {
+function removeProvider(providerId) {
+  return serializeStorage(getProviderStorePath(), () => removeProviderUnlocked(providerId));
+}
+
+async function removeProviderUnlocked(providerId) {
   if (providerId === PERSONAL_CHATGPT_PROVIDER_ID) throw new Error('请在个人 ChatGPT 页面断开账号。');
   if (providerId === APORIA_CLOUD_PROVIDER_ID) return false;
-  const providers = await readStoredProviders();
+  const providers = await readStoredProvidersUnlocked();
   const nextProviders = providers.filter(
     (provider) => provider.id !== providerId,
   );
@@ -459,7 +473,7 @@ async function removeProvider(providerId) {
 
 async function loadApiKey() {
   try {
-    return (await resolveProvider("deepseek")).apiKey || null;
+    return await (await resolveProvider("deepseek")).readApiKey?.() || null;
   } catch {
     return null;
   }
@@ -533,13 +547,15 @@ function themedNativeIcon(_theme) {
 
 function applyWindowTheme(theme) {
   const normalizedTheme = (typeof theme === 'object' ? theme?.base : theme) === "dark" ? "dark" : "light";
+  const palette = windowThemePalette(theme);
   currentWindowTheme = normalizedTheme;
+  currentWindowAppearance = typeof theme === "object" && theme ? { base: normalizedTheme, colors: theme.colors } : normalizedTheme;
+  app.emit("aporiax:window-theme", currentWindowAppearance);
   const image = themedNativeIcon(normalizedTheme);
   if (!image.isEmpty()) {
     setDesktopTrayImage(image);
   }
   if (!mainWindow || mainWindow.isDestroyed()) return normalizedTheme;
-  const palette = windowThemePalette(theme);
   if (!image.isEmpty()) mainWindow.setIcon(image);
   mainWindow.setBackgroundColor(palette.backgroundColor);
   if (
@@ -555,7 +571,7 @@ function applyWindowTheme(theme) {
   return normalizedTheme;
 }
 
-function focusTask(taskId) {
+export function focusTask(taskId, details = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
@@ -565,7 +581,7 @@ function focusTask(taskId) {
     clearTimeout(completionFlashTimer);
     completionFlashTimer = null;
   }
-  mainWindow.webContents.send("desktop:task-requested", { taskId });
+  if (taskId) mainWindow.webContents.send("desktop:task-requested", { taskId, ...details });
 }
 
 function notifyTaskCompleted(payload) {
@@ -691,7 +707,7 @@ async function startHarnessTask(
 
   const provider = await resolveProvider(request?.providerId);
   await fileAccessSettingsReady;
-  if ((strictProvider || request?.automaticRetry === true) && provider.id !== request?.providerId) {
+  if ((strictProvider || request?.providerId || request?.automaticRetry === true) && provider.id !== request?.providerId) {
     throw new Error("The authorized Provider is no longer configured.");
   }
   const messages = await hydrateHarnessMessages(request?.messages);
@@ -1048,10 +1064,17 @@ handleTrustedIpc(ipcMain, "harness:run", async (event, request) => {
   });
 });
 
-handleTrustedIpc(ipcMain, "harness:interrupt", (event, runId) => {
+handleTrustedIpc(ipcMain, "harness:interrupt", async (event, runId, selectedModel) => {
   assertTrustedSender(event);
+  const clientId = String(event.sender.id);
+  if (selectedModel != null) {
+    if (typeof selectedModel.providerId !== 'string' || typeof selectedModel.modelId !== 'string') return false;
+    const provider = await resolveProvider(selectedModel.providerId);
+    if (provider.id !== selectedModel.providerId || !provider.models.some(model => model.id === selectedModel.modelId && !model.disabled)) return false;
+    return harnessTaskRuntime.interrupt(runId, { clientId, pausedModelSwitch: selectedModel });
+  }
   return harnessTaskRuntime.interrupt(runId, {
-    clientId: String(event.sender.id),
+    clientId,
   });
 });
 
@@ -1125,8 +1148,18 @@ app.whenReady().then(() => {
   app.once("will-quit", disposeEnvironment);
   const disposeMemberEnvironment = monitorTaskEnvironment({ powerMonitor, net, runtime: memberExecutor.runtime });
   app.once('will-quit', disposeMemberEnvironment);
+  const startupMaintenance = setTimeout(() => {
+    if (!hasSingleInstanceLock || harnessTaskRuntime.hasActiveRuns() || allExternalRuns().length > 0) return;
+    void maintainRunJournalStore(app.getPath("userData"), {
+      canRebuild: () => !harnessTaskRuntime.hasActiveRuns() && allExternalRuns().length === 0,
+    }).catch(() => {});
+  }, 3_000);
+  startupMaintenance.unref?.();
+  app.once("will-quit", () => clearTimeout(startupMaintenance));
   if (process.platform === "win32") {
-    app.setAppUserModelId("com.aporiax.desktop");
+    // npm start loads the local build without --dev. Separate it from the
+    // installed shortcut by packaging state, not by the Vite dev-server flag.
+    app.setAppUserModelId(app.isPackaged ? "com.aporiax.desktop" : "com.aporiax.desktop.dev");
   }
   attachBlobProtocol(getTaskHistoryStore());
   createMainWindow();
@@ -1151,4 +1184,8 @@ export function getDesktopMainWindow() {
 
 export function getDesktopWindowTheme() {
   return currentWindowTheme;
+}
+
+export function getDesktopWindowAppearance() {
+  return currentWindowAppearance;
 }

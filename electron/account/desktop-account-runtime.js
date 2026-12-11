@@ -72,6 +72,7 @@ export function createDesktopAccountRuntime(options = {}) {
   const legacyCleanup = cleanupLegacyMobileData(userDataPath);
   let accessToken = "";
   let accessExpiresAt = 0;
+  let accessReceivedAt = null;
   let currentSnapshot = emptySnapshot();
   let bootstrapPromise = null;
   let refreshPromise = null;
@@ -82,18 +83,22 @@ export function createDesktopAccountRuntime(options = {}) {
   let historyEpoch = 0;
   const modelQueue = createCloudModelQueue();
 
-  async function request(path, { method = "GET", body, token = "", timeout = REQUEST_TIMEOUT_MS } = {}) {
+  async function request(path, { method = "GET", body, token = "", timeout = REQUEST_TIMEOUT_MS, authorize } = {}) {
     await options.ensureConnection?.();
     const headers = new Headers({ Accept: "application/json" });
     headers.set("X-Aporia-Desktop-Version", app.getVersion());
     if (body !== undefined) headers.set("Content-Type", "application/json");
-    if (token) headers.set("Authorization", `Bearer ${token}`);
-    const response = await fetch(`${apiBaseUrl}${path}`, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeout),
-    });
+    const send = bearer => {
+      if (bearer) headers.set("Authorization", `Bearer ${bearer}`);
+      return fetch(`${apiBaseUrl}${path}`, {
+        method,
+        headers,
+        cache: "no-store",
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeout),
+      });
+    };
+    const response = await (authorize ? authorize(send) : send(token));
     const payload = await parseJson(response);
     if (!response.ok) throw responseError(payload, response.status, "APORIAX_CLOUD_REQUEST_FAILED");
     return payload;
@@ -168,6 +173,7 @@ export function createDesktopAccountRuntime(options = {}) {
     historyEpoch += 1;
     accessToken = "";
     accessExpiresAt = 0;
+    accessReceivedAt = null;
     currentSnapshot = emptySnapshot();
     try {
       await rm(sessionPath, { force: true });
@@ -211,6 +217,7 @@ export function createDesktopAccountRuntime(options = {}) {
   function setAccessToken(result) {
     accessToken = result.accessToken;
     accessExpiresAt = Date.parse(result.accessExpiresAt) || 0;
+    accessReceivedAt = Date.now();
   }
 
   function assertAccountEpoch(epoch) {
@@ -228,6 +235,18 @@ export function createDesktopAccountRuntime(options = {}) {
     return accessToken;
   }
 
+  async function withCurrentAccessToken(epoch, send) {
+    for (;;) {
+      assertAccountEpoch(epoch);
+      const token = await requestAccessToken(epoch);
+      assertAccountEpoch(epoch);
+      // A concurrent refresh may have started or finished while the await
+      // above yielded. Do not dispatch with a credential about to be replaced.
+      if (refreshPromise || token !== accessToken) continue;
+      return send(token, accessReceivedAt);
+    }
+  }
+
   async function refreshRejectedAccessToken(rejectedToken, epoch) {
     if (refreshPromise) await refreshPromise;
     if (!accessToken) throw accountSessionError();
@@ -241,13 +260,17 @@ export function createDesktopAccountRuntime(options = {}) {
 
   async function authenticatedRequest(path, options = {}, retry = true) {
     const epoch = historyEpoch;
-    const token = await requestAccessToken(epoch);
+    let sentToken;
+    const send = () => request(path, { ...options, authorize: dispatch => withCurrentAccessToken(epoch, token => {
+      sentToken = token;
+      return dispatch(token);
+    }) });
     try {
-      return await request(path, { ...options, token });
+      return await send();
     } catch (error) {
-      if (retry && error?.status === 401) {
-        await refreshRejectedAccessToken(token, epoch);
-        return request(path, { ...options, token: accessToken });
+      if (retry && sentToken && error?.status === 401) {
+        await refreshRejectedAccessToken(sentToken, epoch);
+        return send();
       }
       throw error;
     }
@@ -259,14 +282,15 @@ export function createDesktopAccountRuntime(options = {}) {
     if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) {
       throw new Error("APORIAX_AUTHENTICATED_PATH_INVALID");
     }
-    const token = await requestAccessToken(epoch);
-    init.signal?.throwIfAborted();
     const headers = new Headers(init.headers || {});
     headers.set("X-Aporia-Desktop-Version", app.getVersion());
-    headers.set("Authorization", `Bearer ${token}`);
-    const response = await fetch(`${baseUrl}${path}`, {
-      ...init,
-      headers,
+    let sentToken, credentialAgeMs;
+    const response = await withCurrentAccessToken(epoch, (token, receivedAt) => {
+      init.signal?.throwIfAborted();
+      sentToken = token;
+      credentialAgeMs = receivedAt === null ? null : Math.max(0, Date.now() - receivedAt);
+      headers.set("Authorization", `Bearer ${token}`);
+      return fetch(`${baseUrl}${path}`, { ...init, headers, cache: "no-store" });
     });
     if (response.status === 401 && retry) {
       const method = String(init.method || 'GET').toUpperCase();
@@ -281,9 +305,10 @@ export function createDesktopAccountRuntime(options = {}) {
         }
       }
       init.signal?.throwIfAborted();
-      if (!readOnly) onCloudAuthState?.({ stage: 'refreshing' });
+      if (!readOnly) onCloudAuthState?.({ stage: 'refreshing', httpStatus: 401, credentialAgeMs,
+        rejection: preDispatch ? 'before-dispatch' : 'unconfirmed' });
       try {
-        await refreshRejectedAccessToken(token, epoch);
+        await refreshRejectedAccessToken(sentToken, epoch);
         init.signal?.throwIfAborted();
       } catch (error) {
         init.signal?.throwIfAborted();
@@ -576,11 +601,11 @@ export function createDesktopAccountRuntime(options = {}) {
   }
 
   async function refresh() {
-    const refreshed = await rotateRefreshToken();
-    if (!refreshed) {
-      bootstrapPromise = Promise.resolve(currentSnapshot);
-      return currentSnapshot;
-    }
+    // Refreshing the panel is a read, not a reason to invalidate a healthy
+    // bearer that other model/availability requests may still be using.
+    if (!bootstrapPromise) return bootstrap();
+    await bootstrapPromise;
+    if (!accessToken && !await rotateRefreshToken()) return currentSnapshot;
     const hydrated = await hydrateAccount();
     bootstrapPromise = Promise.resolve(hydrated);
     return hydrated;

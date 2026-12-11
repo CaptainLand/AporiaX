@@ -14,6 +14,13 @@ const identity = (provider, model, protocol) => hash([provider.id, provider.base
   ...(provider.kind === 'chatgpt-personal' ? [provider.personalAccountBinding] : [])]);
 const publicAssistant = (message) => ({ content: message.content ?? "", tool_calls: message.tool_calls || [] });
 const invalid = (code) => Object.assign(new Error(code), { code, retryable: false });
+// JSON object order is not a tool schema change. Keep arrays and native
+// output/tool-call items exactly as provided.
+function canonicalSchema(value) {
+  if (Array.isArray(value)) return value.map(canonicalSchema);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalSchema(value[key])]));
+}
 function removePrivate(message, { deepseek = false } = {}) {
   const { aporiaNative, aporiaContinuation, aporiaTaskBrief, aporiaSource, aporiaPinned, aporiaSupersededBy, aporiaBrowserEvidence, reasoning_content, ...wire } = message;
   return { ...wire, ...(deepseek && typeof reasoning_content === "string" ? { reasoning_content } : {}) };
@@ -73,7 +80,7 @@ export function compileProviderWire(provider, body) {
   const tools = (body.tools || []).map(({ type, function: fn }) => {
     if (type !== "function" || !fn?.name) throw invalid("PROVIDER_TOOL_TYPE_UNSUPPORTED");
     return protocol === "responses"
-      ? { type: "function", name: fn.name, description: fn.description || "", parameters: fn.parameters, strict: false }
+      ? { type: "function", name: fn.name, description: fn.description || "", parameters: personal ? canonicalSchema(fn.parameters) : fn.parameters, strict: false }
       : { name: fn.name, description: fn.description || "", input_schema: fn.parameters };
   });
   const choice = typeof body.tool_choice === "object" ? body.tool_choice.function?.name : body.tool_choice;

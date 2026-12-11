@@ -26,6 +26,9 @@ export function retainedWorkReply({ error, changes = [], language = 'zh-CN' }) {
     : category === 'authorization'
       ? english ? 'The model service rejected authentication. Check its sign-in or API credentials before continuing.'
         : '模型服务的身份验证未通过，请检查对应服务的登录或 API 配置后继续。'
+      : category === 'transport' && error.requestNeverConnected === true
+        ? english ? 'The connection to the model service could not be established. Check the network or proxy before continuing.'
+          : '未能与模型服务建立连接。请检查网络或代理后继续；已保存的改动仍保留。'
       : english ? 'Execution stopped before a final model reply was available; the work below remains saved.'
         : '后续执行中断，没能取得模型的最终回复；下面的文件改动仍已保留。';
   const items = retained.slice(0, 20).map(change => {

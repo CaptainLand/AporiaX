@@ -61,7 +61,7 @@ import {
   extractPdfText,
 } from "./attachment-parser.js";
 import { createOpenAICompatibleProvider } from "./runtime/provider-stream.js";
-import { taskRequest, harnessFeedback, providerMessages, recoverConversation, isHumanMessage, requireToolResult } from "./runtime/task-conversation.js";
+import { taskRequest, harnessFeedback, providerMessages, recoverConversation, projectModelHandoffHistory, isHumanMessage, requireToolResult } from "./runtime/task-conversation.js";
 import { isAnchorRestoreNotice } from "./anchor-restore-notice.js";
 import { HISTORY_TOOL, ADAPTIVE_HISTORY_TOOL, readConversationHistory, syncConversationHistoryImages } from "./runtime/conversation-history.js";
 import { snapshotContinuation, restoreContinuation } from "./runtime/continuation-state.js";
@@ -126,11 +126,11 @@ import {
 } from "./runtime/native-tool-catalog.js";
 export { sanitizeConversation } from "./runtime/conversation.js";
 export { getPendingSelfCheckPaths } from "./runtime/self-check-evidence.js";
-import { contentHash, commandOutputPreview, recordReadEvidence, recordVerification, refreshVerification, verificationVersion } from "./runtime/evidence-ledger.js";
+import { contentHash, commandOutputPreview, compactArchivedVerification, recordReadEvidence, recordVerification, refreshVerification, verificationVersion } from "./runtime/evidence-ledger.js";
 import { createWorkspaceSkillInstaller } from './runtime/workspace-skill-install.js';
 import { createFullAutoApproval } from "./runtime/full-auto-approval.js";
 import { APPROVE_ALL_MODE } from '../shared/approval-modes.js';
-import { approvalSkippedError, APPROVE_ALL_GUIDANCE } from './runtime/approve-all-policy.js';
+import { approvalSkippedError, APPROVE_ALL_GUIDANCE, isHandsFreeApproval } from './runtime/approve-all-policy.js';
 import { AGENT_ROLE_TOOLS, AGENT_ROLE_TOOL_NAMES, createAgentRoleTools } from './runtime/agent-role-tools.js';
 import { APPEARANCE_TOOLS, APPEARANCE_TOOL_NAMES, createAppearanceTools } from './runtime/appearance-tools.js';
 import { effectiveRoleSettings as applyRoleOverrides } from '../shared/professional-roles.js';
@@ -148,7 +148,9 @@ import { adaptiveCore, adaptiveHistory, syncAdaptiveGuidance } from "./runtime/a
 import { ToolProgressGuard } from "./runtime/tool-progress-guard.js";
 import { WEB_TOOL_DEFINITIONS, WEB_TOOL_GUIDANCE, isWebToolName, isNetworkToolName } from './runtime/web-tools.js';
 import { createWebRuntime } from './runtime/web-runtime.js';
-import { saveRuntimeCheckpoint, saveRuntimeContext, executeDurableTool } from "./runtime/durable-run.js";
+import { saveRuntimeCheckpoint, saveRuntimeContext, archiveRuntimeContext, runtimeHasUnsettledMainOperations, executeDurableTool } from "./runtime/durable-run.js";
+import { checkpointResponsesFileWrites } from "./runtime/responses-file-checkpoint.js";
+import { parsePreviewTest, previewTestDefinition, PREVIEW_TEST_TOOL, runPreviewTest, supportsLocalPreviewVerification } from './runtime/preview-verification.js';
 import {
   getSandboxStatus,
   runCommandWithFallback,
@@ -1296,8 +1298,14 @@ export async function runHarness({
         sandboxStatus?.autoApprovalSafe,
     );
   const browserEnabled = extensionPolicy?.browser !== false;
-  const workbenchResources = temporaryChat ? null : acquireWorkbenchResources({ runId, taskId, workspacePath: workspaceRoot || workspacePath || "", emit });
+  const localPreviewVerification = supportsLocalPreviewVerification(providerConfig) && browserEnabled && !externalPolicy && !memberRole && acceptanceScope === 'task';
+  const workbenchResources = temporaryChat ? null : acquireWorkbenchResources({ runId, taskId, workspacePath: workspaceRoot || workspacePath || "", emit,
+    ...(localPreviewVerification ? { localPreviewVerification: true } : {}) });
   const browserRuntime = workbenchResources?.browserRuntime || createBrowserRuntime();
+  const previewStepAllowed = name => getToolPermission(permissionPolicy, name) !== 'deny' && isLocalControlToolAvailable(name);
+  const previewVerificationTool = hasWorkspace && localPreviewVerification && isHandsFreeApproval(effectiveApprovalMode) &&
+    previewStepAllowed('browser_open') && previewStepAllowed('present_to_user') &&
+    typeof browserRuntime.bindPreviewTest === 'function' ? previewTestDefinition(previewStepAllowed) : null;
   const webRuntime = webRuntimeFactory();
   const processManager = workbenchResources?.processManager || createPersistentProcessManager({ emit });
   const lspManager = workspaceRoot
@@ -1411,10 +1419,12 @@ export async function runHarness({
     ? ([2,3].includes(savedProfile) && adaptiveAvailable ? savedProfile : savedProfile >= 1 ? 1 : 0)
     : (adaptiveAvailable ? 3 : 1);
   const adaptivePrompt = promptProfile >= 2;
+  const stabilizeResponsesPrefix = provider.kind === 'chatgpt-personal';
   const requestRoute = adaptivePrompt ? 'adaptive' : classifyTaskRequest(messages);
   const menu = taskToolMenu(!recoveryContext && canDiscoverTools && (adaptivePrompt || requestRoute === 'standalone-question'),
-    canDiscoverTools && (savedProfile < 2 || adaptivePrompt) ? savedMenu : undefined, {adaptive: adaptivePrompt});
-  const availableDefinitions = () => [...resolveToolDefinitions(), ...mcpRuntime.toolDefinitions(permission)].map(tool =>
+    canDiscoverTools && (savedProfile < 2 || adaptivePrompt) ? savedMenu : undefined,
+    { adaptive: adaptivePrompt, stableGroupOrder: stabilizeResponsesPrefix, pairWorkspaceTools: stabilizeResponsesPrefix });
+  const availableDefinitions = () => [...resolveToolDefinitions(), ...(previewVerificationTool ? [previewVerificationTool] : []), ...mcpRuntime.toolDefinitions(permission)].map(tool =>
     promptProfile >= 3 && tool.function.name === 'read_conversation_history' ? ADAPTIVE_HISTORY_TOOL : tool);
   let enabledToolDefinitions = provider.supportsTools ? menu.project(availableDefinitions()) : [];
   emit({
@@ -1445,7 +1455,14 @@ export async function runHarness({
       changes: legacyUnderstandingImport.revision.changeCount,
     });
   }
-  const sanitizedHistory = sanitizeConversation(messages, {
+  const hasSavedMain = savedCandidate?.kind === "main";
+  const rawPendingSteering = hasSavedMain
+    ? (messages || []).filter((message) => message?.role === "user" && message?.steeringStatus === "pending")
+    : [];
+  const baseMessages = rawPendingSteering.length
+    ? (messages || []).filter((message) => !(message?.role === "user" && message?.steeringStatus === "pending"))
+    : messages;
+  const sanitizedHistory = sanitizeConversation(baseMessages, {
     supportsImages: provider.supportsImages,
     keepSocialHistory: adaptivePrompt,
   }).map((message, index) => ({ ...message, aporiaHistoryIndex: index }));
@@ -1623,7 +1640,7 @@ export async function runHarness({
       : commandUsesLocalSandbox
         ? "Commands use a temporary workspace copy with conflict-checked syncing. This shares host network and process permissions, not OS isolation."
         : "Host commands require the effective approvals and granted scope. Do not claim isolation.",
-  });
+  }, { appendOnly: stabilizeResponsesPrefix });
 
   const restoredClarifications = clarification ? await clarification.restore() : [];
   const savedMain = savedCandidate?.kind === "main" ? savedCandidate : null;
@@ -1635,11 +1652,17 @@ export async function runHarness({
     if (knowledgeSession.enabled && recoveryKnowledgeId && !knowledgeProjectId) emit({ type: "knowledge.project.selected", knowledgeProjectId: knowledgeSession.projectId, workspaceRoot });
   }
   restoreAgentBudget(savedMain?.agentBudget);
-  const previousHistory = savedMain?.inputHistory || savedMain?.conversation || [];
+  const portableHistory = history => {
+    if (!recoveryContext?.modelChanged) return history;
+    const plain = history.map(({ aporiaNative, reasoning_content, aporiaContinuation, aporiaOutputContinuation, ...message }) => message);
+    return supportsImages ? plain : stripImagePartsFromMessages(plain);
+  };
+  const previousHistory = portableHistory(savedMain?.inputHistory || savedMain?.conversation || []);
   const resumedInput = sanitizedHistory.slice(Math.max(0, latestUserIndex)).map((message, index) =>
     ({ ...message, aporiaHistoryIndex: previousHistory.length + index, aporiaCurrentRequest: isHumanMessage(message) }));
   if (Array.isArray(savedMain?.conversation)) {
-    const restored = recoverConversation(restoreClarificationConversation(savedMain.conversation, restoredClarifications));
+    const recovered = recoverConversation(restoreClarificationConversation(portableHistory(savedMain.conversation), restoredClarifications));
+    const restored = recoveryContext?.modelChanged ? projectModelHandoffHistory(recovered) : recovered;
     const stableInstructions = conversation[0];
     conversation.splice(0, conversation.length, stableInstructions, ...restored.slice(restored[0]?.role === "system" ? 1 : 0),
       activeRequestBoundary, ...resumedInput.map(taskRequest));
@@ -1653,6 +1676,13 @@ export async function runHarness({
     ? [...previousHistory, ...resumedInput]
     : [...sanitizedHistory];
   if (savedMain) restoreProjectedAssistantHistory(conversation, inputHistory);
+  if (recoveryContext?.modelChanged) {
+    const priorText = recoveryContext.previousModelText;
+    if (priorText?.trim()) conversation.push({ role: 'assistant', content: priorText });
+    conversation.push(harnessFeedback('The user selected a different model for this continuation. Keep the saved plan and confirmed work; verify uncertain operations before repeating them.' +
+      (priorText?.trim() ? ' The preceding saved reply is historical; its tool calls were not executed.' : '')));
+    emit({ type: 'context.model-switched', modelName: modelConfig.name || modelId });
+  }
   // Human inputs are appended (including steering/clarification). Workers
   // refresh before tools; do not rehash the entire chat for each refresh.
   let inheritedSource, inheritedRevision, inheritedContext;
@@ -1829,6 +1859,7 @@ export async function runHarness({
           strategy: strategyHistory.briefing(),
     continuation: snapshotContinuation(selfCheck, changeMap), usage: totalUsage, cumulativeUsage: cumulativeUsage(), usageHistoryComplete,
     workerReviewContinuations, agentActivity: witness.snapshot().agentActivity,
+    pendingSteering: control?.snapshot?.().pendingSteering || [],
     workers: [...subagents.values()].map(({ agentId, role, task, background, requiredForCompletion, collected, input, systemOwned }) =>
       ({ agentId, role, task, background, requiredForCompletion, collected, input, systemOwned })),
     });
@@ -1841,14 +1872,8 @@ export async function runHarness({
     onUsage: async usage => { totalUsage = mergeTokenUsage(totalUsage, usage); await persistMainContext(); },
   });
 
-  const applyRuntimeControlBoundary = async () => {
-    const resumingNoProgress = control?.snapshot?.().pauseReasons?.includes("no-progress");
-    await control?.waitIfPaused?.(signal);
-    // A recovered paused run also requires explicit resume, but should not
-    // immediately re-pause using the exhausted snapshot after that action.
-    if (resumingNoProgress) toolProgress.reset();
-    const steeringMessages = control?.consumeSteering?.() || [];
-    if (!steeringMessages.length) return;
+  const applySteeringMessages = async (steeringMessages) => {
+    if (!steeringMessages?.length) return;
     if (!adaptivePrompt) menu.full();
     const mcpSelection = await resolveMcpSteering({ workspacePath: workspaceRoot || "", messages: steeringMessages }, mcpServers);
     mcpServers = mcpSelection.servers;
@@ -1891,6 +1916,37 @@ export async function runHarness({
       count: steeringMessages.length,
     });
   };
+
+  const applyRuntimeControlBoundary = async () => {
+    const resumingNoProgress = control?.snapshot?.().pauseReasons?.includes("no-progress");
+    await control?.waitIfPaused?.(signal);
+    // A recovered paused run also requires explicit resume, but should not
+    // immediately re-pause using the exhausted snapshot after that action.
+    if (resumingNoProgress) toolProgress.reset();
+    await applySteeringMessages(control?.consumeSteering?.() || []);
+  };
+  const carriedPendingSteering = (() => {
+    const merged = new Map();
+    const scoreAttachments = (message) =>
+      (message?.attachments || []).filter((item) => typeof item?.dataUrl === "string" || typeof item?.content === "string").length;
+    for (const source of [savedMain?.pendingSteering || [], rawPendingSteering]) {
+      for (const message of source) {
+        if (!message || message.role !== "user") continue;
+        const content = String(message.content || "").trim();
+        const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+        if (!content && attachments.length === 0) continue;
+        const key = message.id || `content:${content}:${attachments.length}`;
+        const existing = merged.get(key);
+        if (!existing || scoreAttachments(message) > scoreAttachments(existing)) {
+          merged.set(key, { ...message, content, attachments });
+        }
+      }
+    }
+    return [...merged.values()];
+  })();
+  if (carriedPendingSteering.length) {
+    await applySteeringMessages(carriedPendingSteering);
+  }
 
   const loadScopedContextForToolCalls = async (toolCalls) => {
     const retryAfterInstructions = new Set();
@@ -2648,6 +2704,8 @@ export async function runHarness({
     await persistMainContext();
     const changes = buildChanges(changeMap);
     const latest = anchorLatest || anchorBaseline;
+    const skippedFiles = Math.max(anchorBaseline?.skippedFiles || 0, latest?.skippedFiles || 0);
+    const changesRecoverable = changes.every((change) => validateCheckpoint(change));
     return {
       changes,
       anchor: {
@@ -2667,6 +2725,8 @@ export async function runHarness({
             latest &&
             !anchorBaseline.truncated &&
             !latest.truncated &&
+            skippedFiles === 0 &&
+            changesRecoverable &&
             !anchorCaptureError,
         ),
         warning: anchorCaptureError,
@@ -2674,6 +2734,7 @@ export async function runHarness({
     };
   };
 
+  let previousPersonalCache = null;
   try {
     for (let step = 0; ; step += 1) {
       refreshVerification(selfCheck, changeMap);
@@ -2695,6 +2756,7 @@ export async function runHarness({
         await mcpRuntime.refresh({ permissionMode: permission, signal });
         const nextDefinitions = menu.project(availableDefinitions());
         if (JSON.stringify(nextDefinitions) !== JSON.stringify(enabledToolDefinitions)) {
+          previousPersonalCache = null;
           enabledToolDefinitions = nextDefinitions;
           if (promptProfile === 1) conversation[0].content = buildMainInstructions(enabledToolDefinitions);
           tokenAccounting.providerOverheadTokens = estimateManagedConversationTokens([{ role: "system", content: JSON.stringify(enabledToolDefinitions) }]);
@@ -2722,8 +2784,22 @@ export async function runHarness({
           plan,
         },
       );
-      taskBrief.inject(conversation, { version: verificationVersion(changeMap), acceptance: taskAcceptance.briefing(), strategy: strategyHistory.briefing() });
+      taskBrief.inject(conversation, { version: verificationVersion(changeMap), acceptance: taskAcceptance.briefing(),
+        strategy: strategyHistory.briefing(), appendOnly: stabilizeResponsesPrefix });
       if (step === 0) await persistMainContext(); // Save initial originals before any compaction; later boundaries already persist new input.
+      if (stabilizeResponsesPrefix && !plainReplyRequest) {
+        const fileCheckpoint = await checkpointResponsesFileWrites({
+          conversation, changes: changeMap, archive: archiveRuntimeContext,
+          hasUnsettledOperations: runtimeHasUnsettledMainOperations(),
+          holdRecentWriteBelowTokens: step === 0 && recoveryContext ? 0 : Math.floor(contextWindowTokens * 0.55),
+          // A long approval, pause or tool run may have cooled the cache.
+          previousCachedInputTokens: previousPersonalCache && performance.now() - previousPersonalCache.at < 120_000
+            ? previousPersonalCache.tokens : 0,
+          estimateTokens: messages => estimateManagedConversationTokens(messages, tokenAccounting),
+        });
+        if (fileCheckpoint) emit({ type: 'context.compacted', reason: 'completed-large-file-write',
+          ...fileCheckpoint, contextWindowTokens });
+      }
       await summarizeContext();
       if (control?.hasSteering?.()) continue;
       compactManagedConversation({
@@ -2797,13 +2873,19 @@ export async function runHarness({
       requestConversation = completion.requestConversation || requestConversation;
       let { message } = completion;
       const { usage, interrupted: steered } = completion;
+      if (stabilizeResponsesPrefix) {
+        const hit = usage?.input_tokens_details?.cached_tokens ?? usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens;
+        const input = usage?.input_tokens ?? usage?.prompt_tokens;
+        previousPersonalCache = !steered && Number.isSafeInteger(hit) && Number.isSafeInteger(input) && hit > 0 && hit <= input
+          ? { tokens: hit, at: performance.now() } : null;
+      }
       if (message.content) inputHistory.push({ role: "assistant", content: message.content });
       recordProviderUsage(
         tokenAccounting,
         usage,
         requestConversation,
       );
-      totalUsage = mergeTokenUsage(totalUsage, completion.attemptUsage || usage);
+      if (!completion.usageAccounted) totalUsage = mergeTokenUsage(totalUsage, completion.attemptUsage || usage);
       if (steered) {
         if (message.content) conversation.push(assistantHistoryMessage(message));
         emit({ type: "response.steered", usage, totalUsage });
@@ -3340,6 +3422,32 @@ export async function runHarness({
             await authorizeSubagentControl(toolCall.function.name,input);
             const history = adaptivePrompt && input.history !== undefined ? await loadTaskHistory(input.history) : undefined;
             result = {modelResult:{...menu.enable(input,availableDefinitions()), ...(history ? {history} : {})}};
+          } else if (toolCall.function.name === PREVIEW_TEST_TOOL) {
+            if (!previewVerificationTool || !enabledToolDefinitions.some(d => d.function.name === PREVIEW_TEST_TOOL))
+              throw Error('Batch verification is unavailable in this task.');
+            const previewSteps = parsePreviewTest(parseToolArguments(toolCall), previewStepAllowed);
+            const binding = await browserRuntime.bindPreviewTest();
+            result = { modelResult: await runPreviewTest({ steps: previewSteps, observe: binding.observe, assertActive: binding.assertActive, signal,
+              shouldYield: () => Boolean(control?.hasSteering?.()),
+              async dispatch(step, index, evidence) {
+                const subCall = { id: `${toolCall.id}-preview-${index + 1}`, type: 'function', function: {
+                  name: step.tool, arguments: JSON.stringify(evidence ? {} : step.args),
+                } };
+                const subResult = await dispatchNativeTool({ toolCall: subCall, registry: TOOL_REGISTRY, permissionPolicy,
+                  approvalMode: effectiveApprovalMode, requestApproval, sandboxStatus, signal, parseArguments: parseToolArguments,
+                  executeAuthorized: executeTrackedTool, executeContext: { workspaceRoot, browserPresentationAllowed: browserEnabled,
+                    browserRuntime: evidence ? { ...binding.runtime, snapshot: evidence } : binding.runtime } });
+                return subResult.modelResult;
+              },
+              onStep({ index, step, status, receipt }) {
+                const stepEvent = { callId: `${toolCall.id}-preview-${index + 1}`, tool: step.tool, phase,
+                  detail: `${index + 1}/${previewSteps.length} · ${step.action}` };
+                if (status === 'started') { emit({ type: 'tool.requested', ...stepEvent }); emit({ type: 'tool.started', ...stepEvent }); }
+                else emit({ type: 'tool.completed', ...stepEvent, success: receipt.passed,
+                  detail: receipt.reason ? `${stepEvent.detail} · ${receipt.reason}` : stepEvent.detail });
+              },
+            }) };
+            success = result.modelResult.passed;
           } else if (mcpRuntime.hasTool(toolCall.function.name)) {
             // Unknown MCP tools can write/download into the workspace too.
             if (!["mcp_search_tools", "mcp_read_result"].includes(toolCall.function.name)) {
@@ -3642,20 +3750,32 @@ export async function runHarness({
               }, toolVerificationVersion);
             }
           }
-          result = { modelResult: { error: error.message, ...(approvalSkipped ? { skipped: true, code: error.code } : {}) } };
+          result = { modelResult: { error: error.message,
+            ...(error.code === 'PREVIEW_TEST_INPUT_INVALID' && toolCall.function.name === PREVIEW_TEST_TOOL
+              ? { code: error.code, invalidStep: error.previewStep, field: error.previewField, executedSteps: 0 } : {}),
+            ...(approvalSkipped ? { skipped: true, code: error.code } : {}) } };
         }
 
         if (result?.modelResult?.timedOut || result?.modelResult?.isError === true) success = false;
+        const localVerificationCommand = localPreviewVerification && toolCall.function.name === 'run_command' && Boolean(matchedVerificationCandidate);
+        if (localVerificationCommand && typeof result.modelResult?.exitCode === 'number' && result.modelResult.exitCode !== 0) success = false;
 
         await taskAcceptance.afterTool(acceptancePreparation, result?.modelResult, toolCall.id);
+        // The run-owned evidence pager is an MCP runtime helper, not a native
+        // registry tool with the native policy's default-deny fallback.
+        const pageableVerification = localVerificationCommand && typeof result.modelResult?.exitCode === 'number' &&
+          isLocalControlToolAvailable('mcp_read_result') && permissionPolicy.mcp_read_result !== 'deny' &&
+          mcpRuntime.toolDefinitions(permission).some(def => def.function.name === 'mcp_read_result');
         const modelResult = isMcpToolName(toolCall.function.name)
-          ? result.modelResult : await mcpRuntime.retainNativeResult(result.modelResult);
+          ? result.modelResult : await mcpRuntime.retainNativeResult(result.modelResult,
+            pageableVerification ? { archiveAbove: 3200, projectArchived: compactArchivedVerification } : undefined);
         observeToolProgress(toolCall, modelResult, result?.changes || (result?.change ? [result.change] : []));
         const stepDetail = formatToolStepDetail(
           toolCall.function.name,
           modelResult,
           language,
-        );
+        ) || (localVerificationCommand && typeof modelResult?.exitCode === 'number' && modelResult.exitCode !== 0
+          ? (isEnglish ? `Verification failed (exit ${modelResult.exitCode})` : `验证未通过（退出码 ${modelResult.exitCode}）`) : null);
         const shouldRetry =
           !success &&
           (toolCall.function.name === "complete_self_check" ||

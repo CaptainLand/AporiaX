@@ -44,6 +44,7 @@ export async function prepareTaskRetry({
   listActiveRuns,
   interruptRun,
   interruptActive = false,
+  expectedRunId = '',
   canProceed = () => true,
   sleep = (milliseconds) =>
     new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds)),
@@ -67,6 +68,8 @@ export async function prepareTaskRetry({
   if (mainSnapshot !== null) {
     if (!canProceed()) return { ready: false, reason: "cancelled", removedRunIds: [] };
     let matchingMainRuns = activeTaskRuns(mainSnapshot, taskId);
+    const hasNewerRun = () => expectedRunId && matchingMainRuns.some(run => run.runId !== expectedRunId);
+    if (hasNewerRun()) return { ready: false, reason: 'task-still-active', removedRunIds: [] };
     if (!matchingMainRuns.length) {
       return {
         ready: true,
@@ -86,9 +89,12 @@ export async function prepareTaskRetry({
     }
 
     if (typeof interruptRun === "function") {
-      await Promise.allSettled(
+      const stopped = await Promise.allSettled(
         matchingMainRuns.map((run) => interruptRun(run.runId)),
       );
+      if (expectedRunId && !stopped.some(result => result.status === 'fulfilled' && result.value === true)) {
+        return { ready: false, reason: 'model-switch-not-paused', removedRunIds: [] };
+      }
     }
 
     const deadline = Date.now() + timeoutMs;
@@ -98,6 +104,7 @@ export async function prepareTaskRetry({
         const snapshot = await listActiveRuns();
         if (!Array.isArray(snapshot)) throw new Error("Invalid active run snapshot");
         matchingMainRuns = activeTaskRuns(snapshot, taskId);
+        if (hasNewerRun()) return { ready: false, reason: 'task-still-active', removedRunIds: [] };
       } catch {
         return {
           ready: false,
@@ -122,6 +129,7 @@ export async function prepareTaskRetry({
   }
 
   // Compatibility fallback for older preload bridges without activeRuns().
+  if (expectedRunId) return { ready: false, reason: 'main-status-unavailable', removedRunIds: [] };
   if (!canProceed()) return { ready: false, reason: "cancelled", removedRunIds: [] };
   const localEntries = taskRunEntries(rendererRuns, taskId);
   if (!localEntries.length) {
@@ -161,6 +169,7 @@ export async function executeTaskRetry({
   listActiveRuns,
   interruptRun,
   interruptActive = false,
+  expectedRunId = '',
   canProceed,
   onReady,
   startRetry,
@@ -172,6 +181,7 @@ export async function executeTaskRetry({
       listActiveRuns,
       interruptRun,
       interruptActive,
+      expectedRunId,
       canProceed,
     });
     if (!preparation.ready) {

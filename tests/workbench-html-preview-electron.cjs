@@ -32,6 +32,7 @@ app.whenReady().then(async () => {
   const { createPermissionPolicy } = await import(pathToFileURL(resolve('electron/agent-core.js')));
   const { TOOL_REGISTRY } = await import(pathToFileURL(resolve('electron/runtime/native-tool-catalog.js')));
   const { createFullAutoApproval } = await import(pathToFileURL(resolve('electron/runtime/full-auto-approval.js')));
+  const { parsePreviewTest, runPreviewTest } = await import(pathToFileURL(resolve('electron/runtime/preview-verification.js')));
   base = await mkdtemp(join(tmpdir(), "aporiax-html-preview-test-"));
   const workspace = join(base, "workspace");
   const root = join(workspace, "page");
@@ -140,10 +141,99 @@ app.whenReady().then(async () => {
     await nextRun.release();
     await service.request({ ...localContext, action: 'stop', id: demoId, dispose: true });
   }
+  const sequenceHtml = `<!doctype html><button id="pause" aria-pressed="false">Pause</button>
+    <input id="progress" type="range" min="0" max="180" value="0">
+    <select id="speed"><option value="1">Normal</option><option value="2">Double</option></select>
+    <p id="status">Playing</p><a id="leave" href="index.htm">Other document</a>
+    <p id="asset-status"></p><script src="sequence-asset.js"></script>
+    <script>const pause=document.querySelector('#pause'), progress=document.querySelector('#progress'), status=document.querySelector('#status');
+    pause.onclick=()=>{pause.setAttribute('aria-pressed','true');status.textContent='Paused';};
+    setInterval(()=>{if(pause.getAttribute('aria-pressed')==='false')progress.value=(Number(progress.value)+1)%181;},24);</script>`;
+  const assetPath = join(root, 'sequence-asset.js');
+  await writeFile(assetPath, `document.querySelector('#asset-status').textContent = 'Asset initial';`);
+  await writeFile(join(root, 'sequence.html'), sequenceHtml);
+  let unrelatedWorkspaceRevision = 1;
+  const sequenceContext = { ...agentContext, taskId: 'local-preview-sequence', localPreviewVerification: true,
+    localPreviewVersion: () => unrelatedWorkspaceRevision }; // legacy all-workspace hint, now ignored
+  const batch = service.acquire(sequenceContext);
+  const execute = async (name, input, runtime = batch.browserRuntime, permissionPolicy = createPermissionPolicy('workspace-write')) => (await dispatchNativeTool({
+    toolCall: { id: name, function: { name, arguments: JSON.stringify(input) } }, registry: TOOL_REGISTRY, permissionPolicy,
+    approvalMode: 'full-auto', requestApproval: createFullAutoApproval({ approvalMode: 'full-auto', workspaceRoot: workspace,
+      requestApproval: async () => assert.fail('Local protected preview should not prompt in full-auto') }),
+    parseArguments: call => JSON.parse(call.function.arguments), executeAuthorized: present,
+    executeContext: { workspaceRoot: workspace, workbenchPresent: batch.present, browserRuntime: runtime },
+  })).modelResult;
+  await assert.rejects(batch.browserRuntime.bindPreviewTest(), /Present a run-owned/);
+  const local = await execute('present_to_user', { path: 'page/sequence.html' });
+  const sequenceUrl = local.htmlPreviews[0].previewUrl;
+  const bind = async () => {
+    const binding = await batch.browserRuntime.bindPreviewTest();
+    return async (steps, permissionPolicy) => runPreviewTest({
+      ...binding, steps: parsePreviewTest({ steps }, () => true),
+      dispatch: (step, index, evidence) => execute(step.tool, evidence ? {} : step.args,
+        evidence ? { ...binding.runtime, snapshot: evidence } : binding.runtime, permissionPolicy),
+    });
+  };
+  const testSequence = await bind();
+  const verified = await testSequence([
+    { action: 'click', selector: '#pause' },
+    { action: 'assert', selector: '#pause', property: 'aria-pressed', equals: true },
+    { action: 'assert', selector: '#progress', property: 'value', stable_ms: 100 },
+    { action: 'select', selector: '#speed', values: ['2'] },
+    { action: 'assert', selector: '#speed', property: 'value', equals: 2 },
+  ]);
+  assert.equal(verified.passed, true, JSON.stringify(verified));
+  assert.deepEqual(verified.steps[3].selected, ['2']);
+  const tempCheck = join(root, 'tmp-sequence-smoke.cjs');
+  await writeFile(tempCheck, 'console.log("unrelated validation")');
+  await rm(tempCheck);
+  unrelatedWorkspaceRevision++;
+  assert.equal((await testSequence([{ action: 'assert', selector: '#status', property: 'text', equals: 'Paused' }])).passed, true,
+    'creating and deleting an unrelated test script must not stale the loaded preview');
+  const reused = await execute('browser_open', { url: sequenceUrl });
+  assert(reused.reusedPreview && reused.visibleText.includes('Paused'), 'same document must retain state when reused');
+  const failed = await testSequence([
+    { action: 'select', selector: '#speed', values: ['1'] },
+    { action: 'assert', selector: '#status', property: 'text', equals: 'Impossible' },
+    { action: 'select', selector: '#speed', values: ['2'] },
+  ]);
+  assert.equal(failed.passedThrough, 1);
+  assert.equal(failed.failedStep, 2);
+  assert.equal(failed.notRun, 1);
+  assert.equal((await testSequence([{ action: 'assert', selector: '#speed', property: 'value', equals: 1 }])).passed, true);
+  const denied = await testSequence([{ action: 'click', selector: '#pause' },
+    { action: 'assert', selector: '#status', property: 'text', equals: 'Paused' }], createPermissionPolicy('read-only'));
+  assert.match(denied.steps[0].reason, /Permission denied/i);
+  assert.equal(denied.notRun, 1);
+  const ownSession = service.resources.get(reused.browserSessionId);
+  const ownPause = await ownSession.takeover();
+  assert.equal(ownPause.owner, 'user');
+  assert.match((await testSequence([{ action: 'click', selector: '#pause' }])).steps[0].reason, /SCOPE_CHANGED/);
+  await ownSession.release();
+  assert.match((await testSequence([{ action: 'click', selector: '#pause' }])).steps[0].reason, /SCOPE_CHANGED/,
+    'returning control cannot resume an old sequence after user interaction');
+  const afterHandoff = await bind();
+  await writeFile(assetPath, `document.querySelector('#asset-status').textContent = 'Asset actually changed';`);
+  assert.match((await afterHandoff([{ action: 'click', selector: '#pause' }])).steps[0].reason, /preview has changed/);
+  await assert.rejects(batch.browserRuntime.bindPreviewTest(), /preview has changed/);
+  const reloaded = await execute('browser_open', { url: sequenceUrl });
+  assert(!reloaded.reusedPreview && reloaded.visibleText.includes('Playing'), 'edited preview reloads instead of reusing old DOM');
+  assert.match(reloaded.visibleText, /Asset actually changed/);
+  const assetFresh = await bind();
+  await writeFile(join(root, 'sequence.html'), sequenceHtml.replace('Other document','Other document changed'));
+  assert.match((await assetFresh([{ action: 'click', selector: '#pause' }])).steps[0].reason, /preview has changed/);
+  assert(!(await execute('browser_open', { url: sequenceUrl })).reusedPreview);
+  const fresh = await bind();
+  const navigation = await fresh([{ action: 'click', selector: '#leave' },
+    { action: 'assert', selector: '#result', property: 'text', contains: 'Script' }]);
+  assert.equal(navigation.passed, false);
+  assert.match(navigation.steps.at(-1).reason, /SCOPE_CHANGED/);
+  await batch.release();
+  await service.request({ ...sequenceContext, action: 'stop', id: reused.browserSessionId, dispose: true });
   assert.deepEqual(await service.request({ ...context, taskId: "different-task", action: "navigate", id: resource.id, url: "https://example.invalid" }), { missing: true });
   await service.request({ ...context, action: "stop", id: resource.id, dispose: true });
   await assert.rejects(read(resource.url));
-  console.log("PASS: HTML preview rendering, run-owned click/fill/select/press in both automatic modes, cross-origin separation, and preview lifecycle.");
+  console.log("PASS: HTML rendering, original preview guards, plus sequence assertions, failure/permission stop, same-page reuse, reload, takeover and navigation.");
 }).catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {
   clearTimeout(deadline);
   await direct?.close(); await service?.closeAll(); window?.destroy();

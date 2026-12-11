@@ -4,7 +4,7 @@ import { providerErrorCategory } from "./provider-errors.js";
 import { conversationTokenMaterial } from "./multimodal-budget.js";
 import { runtimeRunControl, saveRuntimeCheckpoint, saveRuntimeContext, runtimeRecoveryContext } from "./durable-run.js";
 import { isTemporaryNetworkError } from "./run-control.js";
-import { createLoopRequestIdentity, createRepairRequestIdentity, withLoopRequestIdentity, rememberCloudQuotaPause, rememberModelResponseRecovery, rotateCloudRequest, rememberSuccessfulLoopRequest } from "./cloud-request-identity.js";
+import { createLoopRequestIdentity, createRepairRequestIdentity, withLoopRequestIdentity, rememberCloudQuotaPause, rememberLoopUsageAccounted, rememberModelResponseRecovery, rotateCloudRequest, rememberSuccessfulLoopRequest } from "./cloud-request-identity.js";
 import { waitForModelRecovery } from './model-response-recovery.js';
 import { createHash } from 'node:crypto';
 
@@ -56,14 +56,27 @@ export async function completeLoopRequest({ conversation, contextCheckpoints, ac
         ? control.runRequest((requestSignal) => complete(requestBody(requestConversation), requestSignal), signal)
         : complete(requestBody(requestConversation), signal));
       control?.networkSucceeded();
+      // Account settled usage before any post-response pause or quota wait so
+      // interrupting or switching models during the pause never drops tokens.
+      const settledUsage = result.attemptUsage || result.usage;
+      let usageAccounted = Boolean(requestIdentity.identity.usageAccounted);
+      const willWaitAfterResponse = Boolean(
+        (control && result.cloudQuota?.afterResponse && !requestIdentity.identity.quotaResponseAcknowledged) ||
+        control?.paused,
+      );
+      if (willWaitAfterResponse && settledUsage && !usageAccounted) {
+        await onFailedUsage(settledUsage);
+        await rememberLoopUsageAccounted(requestIdentity);
+        usageAccounted = true;
+      }
       // The completed response is already durable. Pause before returning any
       // tools to execution; resuming consumes that response, never regenerates it.
       if (control && result.cloudQuota?.afterResponse && !requestIdentity.identity.quotaResponseAcknowledged)
         await waitForQuota(result.cloudQuota);
       await control?.waitIfPaused(signal);
-      if (shouldYield()) return { ...result, interrupted: true, requestConversation, partialAnswers };
+      if (shouldYield()) return { ...result, usageAccounted, interrupted: true, requestConversation, partialAnswers };
       await rememberSuccessfulLoopRequest(requestIdentity);
-      return { ...result, requestConversation, partialAnswers,
+      return { ...result, usageAccounted, requestConversation, partialAnswers,
         // Completed text-only continuation includes the preserved prefix. Tool
         // continuations keep normal protocol messages; they are not concatenated.
         message: partialAnswers.length && !result.interrupted && !result.message?.tool_calls?.length

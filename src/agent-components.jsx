@@ -236,7 +236,7 @@ export function ApprovalCard({ approval, onRespond, responding }) {
   const hostFallback = approval.kind === "execute" && !approval.sandbox?.available;
   const sandboxed = approval.kind === "execute" && approval.sandbox?.available;
   return (
-    <section className={`approval-card${hostFallback ? " is-host" : sandboxed ? " is-sandbox" : ""}`}>
+    <section data-approval-id={approval.id} className={`approval-card${hostFallback ? " is-host" : sandboxed ? " is-sandbox" : ""}`}>
       <header className="approval-card-heading">
         <span className="approval-kicker">{tr("需要确认", "Needs confirmation")}</span>
         <strong>{approval.title || tr("需要批准", "Approval required")}</strong>

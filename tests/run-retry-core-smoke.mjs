@@ -63,6 +63,15 @@ assert.equal(protectedResult.ready, false);
 assert.equal(protectedResult.reason, "task-still-active");
 assert.equal(newerRun.has("newer-run"), true);
 
+const modelSwitch = { taskId: 'switch-task', rendererRuns: new Map([['paused-run', { taskId: 'switch-task' }]]),
+  expectedRunId: 'paused-run', interruptActive: true, timeoutMs: 100, pollMs: 1, sleep: async () => undefined };
+assert.equal((await prepareTaskRetry({ ...modelSwitch, listActiveRuns: async () => [{ taskId: 'switch-task', runId: 'paused-run' }],
+  interruptRun: async () => false })).reason, 'model-switch-not-paused');
+let polls = 0;
+assert.equal((await prepareTaskRetry({ ...modelSwitch, listActiveRuns: async () => [{ taskId: 'switch-task', runId: ++polls === 1 ? 'paused-run' : 'new-run' }],
+  interruptRun: async id => { assert.equal(id, 'paused-run'); return true; } })).reason, 'task-still-active');
+assert(modelSwitch.rendererRuns.has('paused-run'));
+
 const scopedRuns = new Map([
   ["old-run", { taskId: "task-3" }],
   ["other-task-run", { taskId: "task-4" }],

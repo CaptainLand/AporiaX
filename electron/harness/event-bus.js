@@ -93,8 +93,8 @@ export class HarnessEventBus {
   #remember(event) {
     if (!this.#maxHistory) return;
     this.#history.push(event);
-    if (this.#history.length > this.#maxHistory) {
-      this.#history.splice(0, this.#history.length - this.#maxHistory);
+    if (this.#history.length >= this.#maxHistory * 2) {
+      this.#history = this.#history.slice(-this.#maxHistory);
     }
   }
 
@@ -156,7 +156,10 @@ export class HarnessEventBus {
 
   history({ since = 0, type = "*", limit = 200 } = {}) {
     const max = Math.max(1, Math.min(2_000, Number(limit) || 200));
-    return this.#history
+    const recent = this.#history.length > this.#maxHistory
+      ? this.#history.slice(-this.#maxHistory)
+      : this.#history;
+    return recent
       .filter((event) => event.sequence > Number(since || 0))
       .filter((event) => matchesPattern(type, event.type))
       .slice(-max);
@@ -174,7 +177,7 @@ export class HarnessEventBus {
         pattern: hook.pattern,
         priority: hook.priority,
       })),
-      historySize: this.#history.length,
+      historySize: Math.min(this.#history.length, this.#maxHistory),
     };
   }
 }

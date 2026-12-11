@@ -39,7 +39,7 @@ const files = [
   'release097-builders.mjs', 'release097-builder-capacity.mjs', 'release097-git.mjs',
   'sandbox-priority-regression.mjs', 'sandbox-harness-integration.mjs', 'sandbox-audit-probes.mjs',
   'mcp-runtime-smoke.mjs', 'extension-library-smoke.mjs', 'extension-ecosystem-regression.mjs', 'extension-discovery.mjs',
-  'provider-stream-smoke.mjs', 'recovery-approval-regression.mjs', 'self-check-evidence-smoke.mjs',
+  'provider-stream-smoke.mjs', 'provider-key-rotation.mjs', 'recovery-approval-regression.mjs', 'self-check-evidence-smoke.mjs',
   'tool-message-contract.mjs', 'runtime-tool-receipts.mjs', 'runtime-smoke.mjs',
 ];
 const results = [];

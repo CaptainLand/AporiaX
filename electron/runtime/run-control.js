@@ -5,10 +5,10 @@ const interrupted = () => Object.assign(new Error("The task was stopped."), { na
 export function createRunControl({ now = Date.now, networkRetryMs = 15_000 } = {}) {
   const reasons = new Set(), listeners = new Set(), steeringListeners = new Set();
   const steeringQueue = [];
-  let stopped = false, online = true, retryTimer = null, failures = 0;
+  let stopped = false, online = true, retryTimer = null, failures = 0, activeRequests = 0;
   let pausedAt = null, pausedMs = 0, durableTail = Promise.resolve();
   const snapshot = () => ({ paused: reasons.size > 0, pauseReasons: [...reasons],
-    pendingSteering: [...steeringQueue], pausedMs: pausedMs + (pausedAt == null ? 0 : now() - pausedAt) });
+    pendingSteering: [...steeringQueue], activeRequests, pausedMs: pausedMs + (pausedAt == null ? 0 : now() - pausedAt) });
   const notify = () => {
     const state = snapshot();
     for (const listener of listeners) {
@@ -40,6 +40,7 @@ export function createRunControl({ now = Date.now, networkRetryMs = 15_000 } = {
   };
   const api = {
     get paused() { return reasons.size > 0; },
+    get activeRequests() { return activeRequests; },
     get environmentPaused() { return reasons.has("sleep") || reasons.has("network"); },
     snapshot,
     activeNow: () => now() - pausedMs - (pausedAt == null ? 0 : now() - pausedAt),
@@ -104,6 +105,7 @@ export function createRunControl({ now = Date.now, networkRetryMs = 15_000 } = {
       });
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
+      activeRequests += 1;
       try {
         const result = await execute(request.signal);
         if (stopped || signal?.aborted) throw interrupted();
@@ -112,7 +114,7 @@ export function createRunControl({ now = Date.now, networkRetryMs = 15_000 } = {
       } catch (error) {
         if (suspended && !stopped && !signal?.aborted) error.code = "TASK_SUSPENDED";
         throw error;
-      } finally { unsubscribe(); signal?.removeEventListener("abort", abort); }
+      } finally { activeRequests = Math.max(0, activeRequests - 1); unsubscribe(); signal?.removeEventListener("abort", abort); }
     },
     abort() { stopped = true; clearRetry(); reasons.clear(); notify(); },
   };

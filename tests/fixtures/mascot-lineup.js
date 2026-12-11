@@ -13,7 +13,7 @@ const floor=new THREE.Mesh(new THREE.PlaneGeometry(200,200),new THREE.ShadowMate
 const geometries=new Map(),materials=new Map(),actors=new Map(),labels=[];
 const helpers={ geometry:(key,factory)=>{if(!geometries.has(key))geometries.set(key,factory());return geometries.get(key);}, material:color=>{if(!materials.has(color))materials.set(color,new THREE.MeshStandardMaterial({color,roughness:.76}));return materials.get(color);} };
 const roles=['main','explore','review','verify','builder','curator'];
-const names=['阿珀 · AporiaX','探奇 · Scout','察微 · Sentry','验准 · Checko','搭匠 · Forge','知序 · Index'];
+const names=['AporiaX','探奇 · Scout','察微 · Sentry','验准 · Checko','搭匠 · Forge','知序 · Index'];
 roles.forEach((role,index)=>{
   const root=new THREE.Group();scene.add(root);
   const actor=role==='main'?createAporiaxMascot(root,helpers):createSpecialistMascot(root,role,helpers);

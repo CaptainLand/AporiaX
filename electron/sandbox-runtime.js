@@ -256,7 +256,12 @@ function sandboxState({
   };
 }
 
-async function getSandboxEngineStatus() {
+const SANDBOX_ENGINE_CACHE_TTL_MS = 15_000;
+let cachedEngineStatus = null;
+let cachedEngineStatusExpiresAt = 0;
+let pendingEngineStatusPromise = null;
+
+async function probeSandboxEngineStatus() {
   let versionResult;
   try {
     versionResult = await dockerResult([
@@ -308,6 +313,27 @@ async function getSandboxEngineStatus() {
     imageReady: true,
     imageId: imageResult.stdout.trim(),
   });
+}
+
+async function getSandboxEngineStatus({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && cachedEngineStatus && now < cachedEngineStatusExpiresAt) {
+    return cachedEngineStatus;
+  }
+  if (!forceRefresh && pendingEngineStatusPromise) {
+    return pendingEngineStatusPromise;
+  }
+  const probe = probeSandboxEngineStatus().then((status) => {
+    cachedEngineStatus = status;
+    cachedEngineStatusExpiresAt = Date.now() + SANDBOX_ENGINE_CACHE_TTL_MS;
+    if (pendingEngineStatusPromise === probe) pendingEngineStatusPromise = null;
+    return status;
+  }, (error) => {
+    if (pendingEngineStatusPromise === probe) pendingEngineStatusPromise = null;
+    throw error;
+  });
+  pendingEngineStatusPromise = probe;
+  return probe;
 }
 
 export function projectSandboxStatusForExecutionMode(status, executionMode = null) {
@@ -367,7 +393,15 @@ export function projectSandboxStatusForExecutionMode(status, executionMode = nul
   };
 }
 
-export async function getSandboxStatus() {
+export async function getSandboxStatus({ forceRefresh = false } = {}) {
+  const mode = currentExecutionMode();
+  if (!forceRefresh && (mode === "direct" || mode === "safe")) {
+    const base = cachedEngineStatus && Date.now() < cachedEngineStatusExpiresAt
+      ? cachedEngineStatus
+      : sandboxState({ state: "skipped", detail: "" });
+    return projectSandboxStatusForExecutionMode(base, mode);
+  }
+  if (forceRefresh) { cachedEngineStatusExpiresAt = 0; pendingEngineStatusPromise = null; }
   const status = await getSandboxEngineStatus();
   return projectSandboxStatusForExecutionMode(status, currentExecutionMode());
 }
@@ -377,6 +411,8 @@ export async function prepareSandbox({
   signal,
   onOutput,
 }) {
+  cachedEngineStatusExpiresAt = 0;
+  pendingEngineStatusPromise = null;
   if (!dataDirectory) {
     throw new Error("Sandbox data directory is required.");
   }
@@ -418,7 +454,7 @@ export async function prepareSandbox({
         `Sandbox image build failed with exit code ${result.exitCode}.`,
     );
   }
-  const nextStatus = await getSandboxStatus();
+  const nextStatus = await getSandboxStatus({ forceRefresh: true });
   if (!nextStatus.available) {
     throw new Error(nextStatus.detail || "Sandbox image is unavailable.");
   }

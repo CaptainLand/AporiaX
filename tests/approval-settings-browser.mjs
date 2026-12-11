@@ -82,10 +82,12 @@ try {
     await warning.getByRole('button', { name: '了解风险，开启' }).click();
     await warning.waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => window.approvalFixture.approvalMode), 'approve-all');
+    assert.equal(await page.evaluate(() => window.approvalFixture.approvalPolicyVersion), 2);
     assert.equal(await page.evaluate(() => window.approvalFixture.executionMode), 'direct');
-    await page.getByText(/需额外授权时跳过，并在 Witness 说明/).waitFor();
+    await page.getByText(/一次授权当前任务/).waitFor();
     await page.getByRole('button', { name: surface === 'permissions' ? '智能确认' : '智能', exact: true }).click();
     assert.equal(await page.evaluate(() => window.approvalFixture.approvalMode), 'smart-auto');
+    assert.equal(await page.evaluate(() => window.approvalFixture.approvalPolicyVersion), null);
     await approval.click();
     await warning.getByRole('button', { name: '取消', exact: true }).click();
     assert.equal(await page.evaluate(() => window.approvalFixture.approvalMode), 'smart-auto');

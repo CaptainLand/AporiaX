@@ -3,6 +3,23 @@ import { ChevronDown } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { reportedRunUsage, reportedUncachedInputTokens } from '../../shared/model-progress-view.js';
 
+function describePrefix(prefix, tr, number) {
+  if (!prefix) return '';
+  switch (prefix.relation) {
+    case 'baseline': return tr('前缀对照起点', 'Prefix baseline');
+    case 'tools_changed': return tr('工具集合或定义变化', 'Tool set or definitions changed');
+    case 'settings_changed': return tr('请求配置变化', 'Request settings changed');
+    case 'input_changed':
+      return tr('旧输入从第 {count} 项变化', 'Prior input changed at item {count}', { count: number.format(prefix.firstChangedItem) });
+    case 'input_shortened': return tr('旧输入已缩短', 'Prior input shortened');
+    case 'append_only': return tr('旧前缀保留，仅追加', 'Prior prefix kept; appended only');
+    case 'identical': return tr('请求前缀未变', 'Request prefix unchanged');
+    case 'sample_limited': return tr('已比较前 {count} 项，其余未采样', 'Compared first {count} items; remainder not sampled',
+      { count: number.format(prefix.sharedInputItems) });
+    default: return '';
+  }
+}
+
 export function RouteTokenUsage({ run, taskId, live }) {
   const { tr, language } = useI18n();
   const [open, setOpen] = useState(false);
@@ -61,14 +78,15 @@ export function RouteTokenUsage({ run, taskId, live }) {
       </button>}
     </div>
     {open && <div className="ra-usage-details">
-      <p>{tr('每行是一条模型请求记录，含子 Agent 和重试；「—」表示服务商未回传数据。', 'One row per model request attempt, including subagents and retries. “—” means usage was not reported.')}</p>
+      <p>{tr('每行是一条模型请求记录，含子 Agent 和重试；「—」表示服务商未回传数据。', 'One row per model request attempt, including subagents and retries. “—” means usage was not reported.')}
+        {page?.entries.some(entry => entry.cachePrefix) && <> {tr('前缀变化为本地请求对照，缓存命中以模型回传为准。', 'Prefix changes compare local requests; cache hits are reported by the model.')}</>}</p>
       {!!page?.entries.length && <div className="ra-usage-table-scroll" tabIndex={0} aria-label={tr('模型调用明细', 'Model call breakdown')}>
         <table className="ra-usage-table">
           <thead><tr>{[tr('调用', 'Call'), tr('总输入', 'All input'), tr('↑ 未命中', '↑ Uncached'), tr('↓ 输出', '↓ Output'), tr('缓存命中率', 'Cache hit rate')].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
           <tbody>{page.entries.map((entry, index) => <tr key={entry.sequence}>
             <th scope="row"><span>{index + 1} · {entry.actor === 'subagent' ? tr('子 Agent', 'Subagent') : 'AporiaX'}</span>{(entry.inherited || entry.attempt > 1 || entry.status === 'failed') && <small>
               {[entry.inherited && tr('接续前', 'Before resume'), entry.attempt > 1 && tr('第 {count} 次尝试', 'Attempt {count}', { count: entry.attempt }), entry.status === 'failed' && tr('失败', 'Failed')].filter(Boolean).join(' · ')}
-            </small>}</th>
+            </small>}{entry.cachePrefix && <small>{describePrefix(entry.cachePrefix, tr, number)}</small>}</th>
             <td>{n(entry.usage?.prompt_tokens)}</td><td>{n(reportedUncachedInputTokens(entry.usage))}</td><td>{n(entry.usage?.completion_tokens)}</td><td>{rate(reportedRunUsage(entry.usage)?.hitRate)}</td>
           </tr>)}</tbody>
         </table>

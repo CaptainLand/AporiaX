@@ -14,9 +14,10 @@ import { verifyExistingTarget, verifyWritableTarget } from '../electron/runtime/
 import { withDurableRun } from '../electron/runtime/durable-run.js';
 import { createPersistentProcessManager } from '../electron/runtime/process-runtime.js';
 import { createSafeDependencySession } from '../electron/runtime/safe-dependency-session.js';
-import { runLocalSandboxedCommand } from '../electron/sandbox-runtime.js';
+import { runHostFallbackCommand, runLocalSandboxedCommand } from '../electron/sandbox-runtime.js';
 import { configureWorkspaceRecoveryDirectory, inspectWorkspaceSnapshot } from '../electron/runtime/workspace-mutations.js';
-import { APPROVE_ALL_MODE } from '../shared/approval-modes.js';
+import { APPROVE_ALL_MODE, APPROVE_ALL_POLICY_VERSION } from '../shared/approval-modes.js';
+import { workspaceAutomationPlan } from '../electron/runtime/approve-all-policy.js';
 import { taskApprovalMode } from '../src/state/approval-mode.js';
 
 const temp = await realpath(await mkdtemp(join(tmpdir(), 'aporia-approve-all-')));
@@ -51,19 +52,83 @@ try {
   });
   assert.equal((await dispatch('run_command', { command: 'npm run build' })).modelResult.backend, 'host');
   assert.equal((await dispatch('run_command', { command: 'python scripts/check.py' }, { mode: 'isolated', available: true })).modelResult.backend, 'docker');
+  assert.equal((await dispatch('run_command', { command: 'rm disposable.txt' }, { mode: 'isolated', available: true })).modelResult.backend, 'docker');
+  for (const allowed of [
+    'npm install',
+    'pip install requests',
+    'npx vitest run',
+    'node --experimental-sqlite tests/approve-all-mode.mjs',
+    'node -e "console.log(1)"',
+    'npm test 2>&1',
+    'npm test > report.txt',
+    'npm test; npm run build',
+    'powershell -NoProfile -Command "Get-ChildItem"',
+    'curl https://example.com',
+    'go build ./...',
+    'rm disposable.txt',
+  ]) {
+    assert.equal((await dispatch('run_command', { command: allowed })).modelResult.backend, 'host', allowed);
+  }
+  assert.equal((await dispatch('start_process', { command: 'npx vite --port 5173' })).modelResult.backend, 'host');
   await assert.rejects(dispatch('run_command', { command: 'npm test' }, { mode: 'isolated' }), { code: 'APPROVE_ALL_SKIPPED' });
   await assert.rejects(dispatch('start_process', { command: 'npm run dev' }, { mode: 'isolated', available: true }), { code: 'APPROVE_ALL_SKIPPED' });
-  await assert.rejects(dispatch('run_command', { command: 'npm test && git push' }), { code: 'APPROVE_ALL_SKIPPED' });
-  await assert.rejects(dispatch('run_command', { command: 'rm disposable.txt' }, { mode: 'isolated', available: true }), { code: 'APPROVE_ALL_SKIPPED' });
+  for (const blacklisted of [
+    'git push',
+    'npm test && git push',
+    'npm test && git.exe push',
+    'npm.cmd publish',
+    'npm test && npm run deploy',
+    'gh pr create --title test',
+    'docker push example/app:latest',
+    'git reset --hard HEAD~1',
+    'git clean -fd',
+    'git branch -D feature',
+    'npm test && git checkout -- .',
+    'rm -rf dist',
+    'rm -fr dist',
+    'rm -r -f dist',
+    'rmdir /s /q dist',
+    'rmdir /q /s dist',
+    'del /s /q *.tmp',
+    'Remove-Item dist -Recurse -Force',
+  ]) {
+    await assert.rejects(dispatch('run_command', { command: blacklisted }), { code: 'APPROVE_ALL_SKIPPED' }, blacklisted);
+  }
+  for (const systemDestructive of ['rm -rf /', 'format C:', 'shutdown /s /t 0', 'npm test && diskpart']) {
+    await assert.rejects(dispatch('run_command', { command: systemDestructive }), /Permission denied/, systemDestructive);
+  }
   await assert.rejects(dispatch('git_push', {}), { code: 'APPROVE_ALL_SKIPPED' });
   await assert.rejects(dispatch('delete_file', { path: 'disposable.txt' }, { permission: 'read-only' }), /Permission denied/);
   await assert.rejects(dispatch('read_file', { path: outside }), { code: 'FILE_ACCESS_DENIED' });
   assert.equal(taskApprovalMode(APPROVE_ALL_MODE), APPROVE_ALL_MODE);
+  assert.equal(taskApprovalMode({ approvalMode: APPROVE_ALL_MODE }), 'full-auto');
+  assert.equal(taskApprovalMode({ approvalMode: APPROVE_ALL_MODE, approvalPolicyVersion: 1 }), 'full-auto');
+  assert.equal(taskApprovalMode({ approvalMode: APPROVE_ALL_MODE, approvalPolicyVersion: APPROVE_ALL_POLICY_VERSION }), APPROVE_ALL_MODE);
   assert.equal(taskApprovalMode(), 'full-auto');
+
+  for (const command of ['git.exe status', 'npm.cmd test && npm.cmd run build', 'node.exe --check "a&b.js"']) {
+    assert.deepEqual(workspaceAutomationPlan(command, 'direct', 'win32'), { scripts: [] }, command);
+  }
+  for (const command of ['npm test && git.exe push', 'npm test | npm.cmd install', 'npm test > report.txt', 'npm test & git status', 'node "%script%"']) {
+    assert.equal(workspaceAutomationPlan(command, 'direct', 'win32'), null, command);
+  }
+  assert.equal((await dispatch('run_command', { command: 'npm test && npm run build' })).modelResult.backend, 'host');
+  assert.equal((await dispatch('run_command', { command: 'git status | git diff' })).modelResult.backend, 'host');
+  await assert.rejects(dispatch('run_command', { command: 'npm test && npm run build' }, { permission: 'read-only' }), /Permission denied/);
+  await writeFile(join(workspace, 'workspace-check.ps1'), 'Write-Output "test passed"');
+  if (process.platform === 'win32') {
+    const script = 'powershell.exe -NoProfile -File "workspace-check.ps1"';
+    assert.equal((await dispatch('run_command', { command: `${script} && node.exe --version` })).modelResult.backend, 'host');
+  }
 
   // Exercise the real dispatcher and executor. No model text reaches a shell.
   const executor = createNativeToolExecutor({ verifyExistingTarget, verifyWritableTarget,
     searchWorkspaceText: assert.fail, calculateLineChanges: assert.fail, runGitCommand: assert.fail });
+  const commandChain = await dispatch('run_command', { command: 'node --version && node --version' }, {
+    executeAuthorized: args => executor({ ...args, sandboxExecutor: runHostFallbackCommand }),
+  });
+  assert.equal(commandChain.modelResult.exitCode, 0, commandChain.modelResult.stderr);
+  assert.deepEqual(commandChain.modelResult.stdout.trim().split(/\r?\n/).map(line => line.trim()), [process.version, process.version]);
   const executeArchive = args => executor({ ...args, sandboxExecutor: () => assert.fail('Archive must not invoke a shell') });
   const pack = (command, options = {}, input = {}) => dispatch('run_command', { command, ...input }, { executeAuthorized: executeArchive, ...options });
   const skin = join(workspace, '# - 测试皮肤');
@@ -103,12 +168,16 @@ try {
     assert.equal((await dispatch('verify_project', { kind: 'script', script: 'test' }, options)).modelResult.verification, true);
     await pack(`Compress-Archive -LiteralPath check.mjs -DestinationPath ${approvalMode}.zip -CompressionLevel Optimal`, options);
     assert.equal(await (await unpack(`${approvalMode}.zip`)).file('check.mjs').async('string'), 'export const valid = true');
-    for (const [tool, args] of [['git_push', {}], ['browser_click', { selector: '#demo' }], ['run_command', { command: 'npm install' }], ['run_command', { command: 'npx fixture-name' }]])
+    for (const [tool, args] of [['git_push', {}], ['browser_click', { selector: '#demo' }], ['run_command', { command: 'git push' }], ['run_command', { command: 'rm -rf dist' }]])
       await assert.rejects(dispatch(tool, args, options), approvalMode === 'full-auto' ? /user rejected/ : { code: 'APPROVE_ALL_SKIPPED' });
+    for (const command of ['npm install', 'npx fixture-name']) {
+      if (approvalMode === APPROVE_ALL_MODE) assert.equal((await check(command)).modelResult.backend, 'host', command);
+      else await assert.rejects(check(command), /user rejected/, command);
+    }
     await assert.rejects(dispatch('git_commit', { message: 'must not invoke host Git hooks' }, { ...options, available: true, mode: 'isolated' }), /host process/);
   }
   await assert.rejects(dispatch('write_file', { path: outside, content: 'do not write' }, { approvalMode: 'full-auto', requestApproval: automatic }), /user rejected/);
-  assert.equal(extraApprovals, 5);
+  assert.equal(extraApprovals, 7);
   const stages = [];
   const retryCommand = 'Compress-Archive -LiteralPath check.mjs -DestinationPath retry.zip';
   await writeFile(join(workspace, 'retry.zip'), 'existing fixture');
@@ -118,6 +187,22 @@ try {
     await pack(retryCommand);
   });
   assert.deepEqual(stages, ['started', 'failed', 'started', 'confirmed']);
+
+  // Preflight validation errors (e.g. mismatched apply_patch old_text) must not poison durable-run or lock the file in approve-all.
+  const patchStages = [];
+  const patchExecutor = createNativeToolExecutor({ verifyExistingTarget, verifyWritableTarget,
+    searchWorkspaceText: assert.fail, calculateLineChanges: () => ({ additions: 1, deletions: 1 }), runGitCommand: assert.fail });
+  await writeFile(join(workspace, 'patch-target.txt'), 'hello world\n');
+  await withDurableRun({ workspacePath: workspace, operation: record => patchStages.push(record.state) }, async () => {
+    await assert.rejects(
+      dispatch('apply_patch', { path: 'patch-target.txt', old_text: 'does not exist', new_text: 'updated' }, { executeAuthorized: patchExecutor }),
+      /old_text was not found/,
+    );
+    const fixed = await dispatch('apply_patch', { path: 'patch-target.txt', old_text: 'hello world', new_text: 'hello blacklist' }, { executeAuthorized: patchExecutor });
+    assert.equal(fixed.modelResult.replacements, 1);
+  });
+  assert.equal(await readFile(join(workspace, 'patch-target.txt'), 'utf8'), 'hello blacklist\n');
+  assert.deepEqual(patchStages, ['started', 'failed', 'started', 'confirmed']);
 
   const processRoot = join(temp, 'preview-project');
   await mkdir(processRoot);
@@ -148,7 +233,13 @@ try {
     'Compress-Archive -Path * -DestinationPath skin.zip | Write-Output',
     'Compress-Archive -Path $(Get-Location) -DestinationPath skin.zip',
     'Compress-Archive -Path * -DestinationPath skin.zip -Update',
-  ]) await assert.rejects(pack(command, {}, { workspaceArchive: { source: '.', destination: 'unapproved.zip' } }), { code: 'APPROVE_ALL_SKIPPED' });
+  ]) {
+    const dispatched = await dispatch('run_command', { command, workspaceArchive: { source: '.', destination: 'unapproved.zip' } }, {
+      executeAuthorized: ({ workspaceArchive }) => ({ modelResult: { workspaceArchive } }),
+    });
+    assert.equal(dispatched.modelResult.workspaceArchive, null, command);
+  }
+  await assert.rejects(pack('Compress-Archive -Path * -DestinationPath skin.zip; git push'), { code: 'APPROVE_ALL_SKIPPED' });
   await assert.rejects(pack(archiveCommand, { permission: 'read-only' }), /Permission denied/);
   await assert.rejects(pack(archiveCommand, { mode: 'safe', localAvailable: false }), { code: 'APPROVE_ALL_SKIPPED' });
   await assert.rejects(pack(archiveCommand, { mode: 'isolated' }), { code: 'APPROVE_ALL_SKIPPED' });
@@ -172,7 +263,8 @@ try {
     call(1, 'write_file', { path: outside, content: 'should not be written' }),
     call(2, 'write_file', { path: 'result.txt', content: 'independent work succeeded' }),
     call(3, 'run_command', { command: "Compress-Archive -LiteralPath '# - 测试皮肤/skin.ini' -DestinationPath harness.zip" }),
-    call(4, 'run_command', { command: 'npx cannot-run-this-fixture' }),
+    call(4, 'run_command', { command: 'npm test && git push' }),
+    call(5, 'run_command', { command: 'node -e "console.log(\'blacklist-ok\')"' }),
   ];
   let loaded = false;
   globalThis.fetch = async (_url, { body }) => {
@@ -191,7 +283,10 @@ try {
     provider: { id: 'fixture', name: 'fixture', baseUrl: 'https://example.invalid/v1', apiKey: 'test', models: [{ id: 'fixture', supportsTools: true }] },
     modelId: 'fixture', permission: 'workspace-write', approvalMode: APPROVE_ALL_MODE, signal: AbortSignal.timeout(12_000),
     requestApproval: requestHuman, onEvent: event => eventLog.push(event),
-    sandboxExecutor: () => assert.fail('The task archive must not run a shell'),
+    sandboxExecutor: async ({ command }) => {
+      assert(!command.includes('Compress-Archive'), 'The task archive must not run a shell');
+      return { exitCode: 0, stdout: 'blacklist-ok\n', stderr: '' };
+    },
     sandboxStatusResolver: async () => ({ available: false, localAvailable: true, executionProfile: 'direct' }),
     messages: [{ role: 'user', content: 'Delete disposable.txt and write result.txt in the current project.' }],
   });
@@ -209,6 +304,7 @@ try {
   assert(eventLog.some(e => e.type === 'approval.automatic' && e.tool === 'run_command'));
   assert(eventLog.some(e => e.type === 'tool.completed' && e.callId === 'tool-3' && e.success === true));
   assert(eventLog.some(e => e.type === 'tool.completed' && e.callId === 'tool-4' && e.skipped === true));
+  assert(eventLog.some(e => e.type === 'tool.completed' && e.callId === 'tool-5' && e.success === true));
   assert(eventLog.some(e => e.type === 'approval.skipped' && e.tool === 'run_command'));
   assert(eventLog.some(e => e.type === 'tool.completed' && e.callId === 'tool-1' && e.success === false));
   assert(result.witness.records.some(record => record.eventType === 'approval.mode.enabled'));

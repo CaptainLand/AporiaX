@@ -16,6 +16,21 @@ export const TASK_JSON_TOO_LARGE = "TASK_JSON_TOO_LARGE";
 const TASK_ID_PATTERN = /^[a-zA-Z0-9._-]{1,120}$/;
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 
+export async function readIndexedDesktopTaskIds(dataDirectory) {
+  const path = join(dataDirectory, "aporiax-store", "index.json");
+  try { return parseTaskIndex(await readFile(path, "utf8")).taskIds; }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+
+function parseTaskIndex(contents) {
+  const parsed = JSON.parse(contents);
+  if (!Array.isArray(parsed?.taskIds) || parsed.taskIds.some(id => typeof id !== "string" || !TASK_ID_PATTERN.test(id)) ||
+      !Number.isSafeInteger(parsed.revision ?? 0) || (parsed.revision ?? 0) < 0) {
+    throw new Error("Invalid task index.");
+  }
+  return { taskIds: [...new Set(parsed.taskIds)], revision: parsed.revision ?? 0 };
+}
+
 function assertTaskId(id) {
   if (!TASK_ID_PATTERN.test(String(id || ""))) {
     throw new Error("Invalid task id for the task history store.");
@@ -187,11 +202,7 @@ export function createTaskHistoryStore(
 
   async function readIndex() {
     try {
-      const parsed = JSON.parse(await readFile(indexPath, "utf8"));
-      if (!Array.isArray(parsed?.taskIds) || parsed.taskIds.some((id) => !TASK_ID_PATTERN.test(id)) ||
-          !Number.isSafeInteger(parsed.revision ?? 0) || (parsed.revision ?? 0) < 0)
-        throw new Error("Invalid task index.");
-      return { taskIds: [...new Set(parsed.taskIds)], revision: parsed.revision ?? 0 };
+      return parseTaskIndex(await readFile(indexPath, "utf8"));
     } catch (error) {
       if (error.code === "ENOENT") return null;
       damagedIndex = true;

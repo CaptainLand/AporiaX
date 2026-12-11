@@ -4,7 +4,7 @@ import {
   planAgentBudget,
   runWithAgentBudget,
 } from "../electron/harness/agent-budget.js";
-import { projectSandboxStatusForExecutionMode } from "../electron/sandbox-runtime.js";
+import { getSandboxStatus, projectSandboxStatusForExecutionMode } from "../electron/sandbox-runtime.js";
 
 const directPlan = planAgentBudget({ executionMode: "direct" });
 assert.equal(directPlan.executionMode, "direct");
@@ -45,5 +45,13 @@ const isolatedUnavailable = projectSandboxStatusForExecutionMode(
 );
 assert.equal(isolatedUnavailable.available, false);
 assert.equal(isolatedUnavailable.fallbackAvailable, false);
+
+const directRuntimeStatus = await runWithAgentBudget(directPlan, {}, () => getSandboxStatus());
+assert.equal(directRuntimeStatus.executionProfile, "direct");
+assert.equal(directRuntimeStatus.backend, "host");
+const safeRuntimeStatus = await runWithAgentBudget(planAgentBudget({ executionMode: "safe" }), {}, () => getSandboxStatus());
+assert.equal(safeRuntimeStatus.executionProfile, "safe");
+assert.equal(safeRuntimeStatus.backend, "local-workspace");
+assert.equal(safeRuntimeStatus.localAvailable, true);
 
 console.log("execution mode wiring smoke: PASS");

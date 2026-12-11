@@ -6,7 +6,7 @@ import { RoleRobot } from '../../src/settings/RoleRobot.jsx';
 import { officePageRoster } from '../../src/office/office-model.js';
 import '../../src/styles.css';
 import '../../src/office/office.css';
-const names = ['阿珀','探奇','察微','验准','搭匠','知序'];
+const names = ['AporiaX','探奇','察微','验准','搭匠','知序'];
 const roles = ['main','explore','review','verify','builder','curator'];
 const roster = officePageRoster(roles.map((role, index) => ({ id: index ? role : 'lead', role, name: names[index], color: '#84a98a', state: 'working', statusText: '工作中' })));
 function Fixture() {

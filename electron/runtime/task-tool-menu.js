@@ -39,8 +39,9 @@ export function taskCapability(name) {
   return 'workspace_read';
 }
 const base = new Set(['read_conversation_history']);
-function adaptiveLoader(defs) {
+function adaptiveLoader(defs, stableGroupOrder) {
   const allowed = [...new Set(defs.filter(d=>!base.has(d.function.name)).map(d=>taskCapability(d.function.name)))];
+  if (stableGroupOrder) allowed.sort();
   if (!allowed.length && !defs.some(d=>d.function.name === 'read_conversation_history')) return null;
   const choices = allowed.map(x=>x+': '+detail[x]).join('; ');
   const properties = {};
@@ -57,7 +58,7 @@ function group(name) {
   if (/^mcp_|skill|theme|appearance/.test(name)) return 'extensions';
   return 'workspace';
 }
-export function taskToolMenu(compact, saved, {adaptive=false}={}) {
+export function taskToolMenu(compact, saved, {adaptive=false, stableGroupOrder=false, pairWorkspaceTools=false}={}) {
   const active = new Set(saved?.groups?.filter(x=>adaptive ? Object.hasOwn(detail,x) : groups.has(x)) || []);
   let light = saved ? saved.compact === true : compact;
   return {
@@ -65,7 +66,7 @@ export function taskToolMenu(compact, saved, {adaptive=false}={}) {
     full:()=>{light=false;},
     project(defs) {
       if (adaptive) {
-        const discover = adaptiveLoader(defs);
+        const discover = adaptiveLoader(defs, stableGroupOrder);
         return [...(discover ? [discover] : []),...defs.filter(d=>base.has(d.function.name)||active.has(taskCapability(d.function.name)))];
       }
       if (!light || active.has('all') || !defs.length) return defs;
@@ -78,7 +79,12 @@ export function taskToolMenu(compact, saved, {adaptive=false}={}) {
         const requested=input.groups ?? [];
         const permitted=new Set(defs.filter(d=>!base.has(d.function.name)).map(d=>taskCapability(d.function.name)));
         if ((!requested.length && input.history===undefined) || requested.some(x=>!permitted.has(x))) throw Error('Requested tool group is not available for this task.');
-        const newGroups=[...new Set(requested.filter(x=>!active.has(x)))];
+        // Editing normally includes inspection and read-back. Load both in one
+        // explicit write phase, not by guessing intent or adding tools to short chat.
+        // These definitions have already been filtered by the real permission policy.
+        const effective = pairWorkspaceTools && requested.includes('workspace_write') && permitted.has('workspace_read')
+          ? [...requested, 'workspace_read'] : requested;
+        const newGroups=[...new Set(effective.filter(x=>!active.has(x)))];
         for (const x of newGroups) active.add(x);
         return {enabled:newGroups, alreadyAvailable:requested.filter(x=>!newGroups.includes(x))};
       }

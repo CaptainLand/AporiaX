@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { normalizeTokenUsage } from "./runtime/token-usage.js";
 export { mergeTokenUsage } from "./runtime/token-usage.js";
 import { isHumanMessage } from "./runtime/task-conversation.js";
+import { coalesceTaskBriefForCompaction } from "./runtime/task-brief.js";
 import { isAnchorRestoreNotice } from "./anchor-restore-notice.js";
 import { conversationTokenMaterial } from "./runtime/multimodal-budget.js";
 import { assertLocalControlTool } from "./control/policy.js";
@@ -340,8 +341,10 @@ export function compactConversationForRequest({
   // reference exists. Recent exchanges stay verbatim; failure diagnostics and
   // byte-page references survive. Never mutate the caller on budget failure.
   let prunedToolOutputs = 0;
-  const workingConversation = conversation.map((message, index) => {
-    if (index >= conversation.length - 8 || message.role !== "tool" ||
+  const briefCompacted = coalesceTaskBriefForCompaction(conversation);
+  const coalescedTaskBriefs = conversation.length - briefCompacted.length;
+  const workingConversation = briefCompacted.map((message, index) => {
+    if (index >= briefCompacted.length - 8 || message.role !== "tool" ||
         typeof message.content !== "string" || message.content.length <= 8_000) return message;
     const value = safeJsonParse(message.content);
     if (!value?.resultRef?.id || value.resultRef.readTool !== "mcp_read_result") return message;
@@ -351,12 +354,14 @@ export function compactConversationForRequest({
     prunedToolOutputs++;
     return { ...message, content: summary };
   });
-  if (prunedToolOutputs && fitsTarget(workingConversation)) {
-    const checkpoint = { ...buildStructuredContextCheckpoint([], { plan }), prunedToolOutputs };
+  if ((prunedToolOutputs || coalescedTaskBriefs) && fitsTarget(workingConversation)) {
+    const checkpoint = { ...buildStructuredContextCheckpoint([], { plan }), prunedToolOutputs,
+      ...(coalescedTaskBriefs ? { coalescedTaskBriefs } : {}) };
     conversation.splice(0, conversation.length, ...workingConversation);
     contextCheckpoints.push(checkpoint);
     if (contextCheckpoints.length > 8) contextCheckpoints.splice(0, contextCheckpoints.length - 8);
-    onEvent?.({ type: "context.compacted", checkpoint, reason: "archived-tool-output-prune",
+    onEvent?.({ type: "context.compacted", checkpoint,
+      reason: prunedToolOutputs ? "archived-tool-output-prune" : "task-brief-metadata-coalesced",
       compactedMessages: 0, estimatedTokensBefore,
       estimatedTokensAfter: estimateConversationTokens(conversation, accounting), contextWindowTokens,
       requestBytesBefore: bytesBefore, requestBytesAfter: inputBudgetBytes === null ? null : measureRequestBytes(conversation) });

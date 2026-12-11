@@ -1,0 +1,133 @@
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+body { font: 13px Inter, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; user-select: none; }
+.pet-progress-label:not([hidden]) {
+  box-sizing: border-box; height: 30px; width: max-content; max-width: calc(100% - 4px); margin: 2px;
+  display: flex; align-items: center; gap: 0; padding: 0 10px;
+  border: 1px solid #343941; border-radius: 9px; background: #191c21; color: #eaedf2;
+  font-size: 12px; white-space: nowrap;
+}
+#progress-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#progress-time { flex: none; color: #a4afbc; font-variant-numeric: tabular-nums; }
+.pet-progress-popup[data-side="left"] .pet-progress-label { margin-left: auto; }
+#companion {
+  position: absolute; inset: 7px 7px 4px; padding: 0;
+  border: 0; border-radius: 28px; background: transparent; cursor: grab; touch-action: none;
+}
+#companion[data-dragging="true"] { cursor: grabbing; }
+#dock-handle {
+  position: absolute; inset: 0; width: 100%; height: 100%; border: 0; padding: 0;
+  background: rgba(32, 173, 235, .025); cursor: grab; touch-action: none;
+}
+#dock-handle::before {
+  content: ""; position: absolute; top: 50%; width: 4px; height: 38px; max-height: 78%;
+  transform: translateY(-50%); border-radius: 999px; background: #398ad6;
+}
+#dock-handle[data-side="left"]::before { left: 1px; }
+#dock-handle[data-side="right"]::before { right: 1px; }
+#dock-handle:is(:hover, :focus-visible, [data-notice="true"])::before { background: #7ac3ff; box-shadow: 0 0 5px #398ad6a0; }
+#dock-handle:focus-visible { outline: 1px solid #398ad6; outline-offset: -1px; }
+#companion:focus-visible { outline: 2px solid #58c9ff; outline-offset: -3px; }
+#sprite {
+  position: absolute; width: 113px; height: 113px; left: 50%; top: 50%;
+  transform: translate(-50%, -50%); pointer-events: none;
+  filter: drop-shadow(0 2px 3px #09244375);
+}
+.glow {
+  position: absolute; inset: 11px 13px; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(ellipse, #20adeb70, transparent 70%);
+  opacity: 0; transition: opacity .18s ease;
+}
+#companion:hover .glow { opacity: .62; }
+#companion[data-state="working"] .glow { opacity: .68; animation: breath 2.8s ease-in-out infinite alternate; }
+@keyframes breath { to { opacity: .38; transform: scale(.84); } }
+#badge {
+  position: absolute; top: 1px; right: 4px; min-width: 11px; padding: 3px 5px;
+  border-radius: 10px; background: #142f4e; color: #e8f7ff; text-align: center;
+  font-size: 10px; font-weight: 700; line-height: 12px; box-shadow: 0 1px 5px #0006;
+}
+#companion[data-state="attention"] #badge { background: #ffe0a8; color: #54330a; }
+#reaction {
+  position: absolute; z-index: 1; left: 50%; top: 0; transform: translateX(-50%);
+  border: 1px solid #2e3034; border-radius: 20px; padding: 4px 9px;
+  color: #eaedf2; background: #1a1d20; white-space: nowrap; pointer-events: none;
+  font-size: 12px;
+}
+#companion[data-reacting="true"] #sprite { animation: reply-hop 320ms ease-out; }
+#companion[data-reacting="true"] .glow { opacity: .91; }
+@keyframes reply-hop {
+  42% { transform: translate(-50%, calc(-50% - 9px)) scale(1.055); }
+  76% { transform: translate(-50%, calc(-50% + 1px)) scale(.985); }
+}
+#composer {
+  /* Fallback while the first themed layout is delivered by the main process. */
+  --chat-bg: #0f1114;
+  --chat-panel: #14161a;
+  --chat-raised: #1a1d20;
+  --chat-hover: #26282c;
+  --chat-border: #2e3034;
+  --chat-muted: #8f9297;
+  --chat-secondary: #b1b4b9;
+  --chat-text: #eaedf2;
+  --chat-accent: #7ac3ff;
+  color-scheme: var(--chat-scheme, dark);
+  position: absolute; inset: 4px; box-sizing: border-box;
+  border: 1px solid var(--chat-border); border-radius: 16px; background: var(--chat-bg); color: var(--chat-text);
+  box-shadow: 0 2px 5px #0006; overflow: hidden;
+}
+#composer:not([hidden]) { display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.compose-actions, .compose-window-actions { display: flex; align-items: center; gap: 8px; }
+.compose-window-actions { gap: 3px; margin-inline-end: auto; }
+#dock-handle[data-dragging="true"], #composer .compose-box[data-dragging="true"] { cursor: grabbing; }
+.chat-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px 14px; scrollbar-width: thin; scrollbar-color: var(--chat-hover) transparent; user-select: text; }
+#chat-welcome { padding: 22px 4px 10px; }
+#chat-welcome strong { font-size: 17px; font-weight: 600; }
+#chat-thread { display: grid; gap: 17px; }
+.chat-message { max-width: 95%; min-width: 0; justify-self: stretch; }
+.chat-message[data-role="user"] { justify-self: end; max-width: 88%; }
+.chat-author { font-size: 11px; font-weight: 600; margin-bottom: 6px; }
+.chat-message .bubble { margin: 0; font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-message .bubble strong { font-weight: 650; }
+.chat-message[data-role="user"] .bubble { padding: 8px 12px; border-radius: 18px; background: var(--chat-raised); }
+.chat-notice, .chat-sources { margin: 6px 0 0; color: var(--chat-muted); font-size: 11px; overflow-wrap: anywhere; }
+.chat-notice { color: var(--chat-notice, #e8be80); }
+.chat-sources summary { color: var(--chat-accent); cursor: pointer; }
+.chat-sources ul { margin: 5px 0 0; padding-left: 17px; }
+#compose-form { display: grid; gap: 7px; padding: 10px 12px 12px; }
+.compose-box { border: 1px solid var(--chat-border); border-radius: 14px; background: var(--chat-panel); padding: 6px 8px 7px; cursor: grab; }
+.compose-box:focus-within { border-color: var(--chat-focus, #505357); }
+#compose-input {
+  display: block; width: 100%; min-width: 0; box-sizing: border-box; resize: none;
+  border: 0; padding: 4px; outline: none; color: var(--chat-text);
+  background: transparent; font: inherit; font-size: 14px; line-height: 1.5; cursor: text; user-select: text;
+}
+#composer button { color: var(--chat-secondary); font: inherit; border: 0; border-radius: 9px; background: transparent; cursor: pointer; }
+#composer button:hover:not(:disabled) { background: var(--chat-hover); color: var(--chat-text); }
+#composer button:disabled { cursor: default; }
+#composer button svg { width: 15px; height: 15px; stroke: currentColor; stroke-width: 1.65; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+#compose-close, #compose-reset, #compose-send { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; flex: none; }
+.compose-actions { justify-content: flex-end; touch-action: none; }
+#composer #compose-stop { padding: 5px 9px; font-size: 11px; }
+#composer #compose-send { border-radius: 50%; color: var(--chat-action-text, var(--chat-bg)); background: var(--chat-action, var(--chat-text)); }
+#composer #compose-send:hover:not(:disabled) { color: var(--chat-action-hover-text, var(--chat-bg)); background: var(--chat-action-hover, var(--chat-accent)); }
+#composer #compose-send:disabled { color: var(--chat-muted); background: var(--chat-hover); }
+#compose-send .close-icon { display: none; }
+#composer #compose-send[data-action="close"] { color: var(--chat-muted); background: var(--chat-hover); }
+#composer #compose-send[data-action="close"]:is(:hover, :focus-visible) { color: var(--chat-text); background: var(--chat-border); }
+#compose-send[data-action="close"]:is(:hover, :focus-visible) .send-icon { display: none; }
+#compose-send[data-action="close"]:is(:hover, :focus-visible) .close-icon { display: initial; }
+#compose-status { margin: 0 3px; color: var(--chat-muted); font-size: 11px; line-height: 1.4; }
+#composer button:focus-visible, .chat-scroll:focus-visible { outline: 2px solid var(--chat-accent); outline-offset: -2px; }
+#composer[data-view="compact"]:not([hidden]) {
+  display: block; inset: 3px; border: 0; border-radius: 999px; background: transparent;
+}
+#composer[data-view="compact"] :is(.compose-window-actions, .chat-scroll, #compose-status) { display: none; }
+#composer[data-view="compact"] #compose-form { display: block; height: 100%; padding: 0; }
+#composer[data-view="compact"] .compose-box {
+  display: flex; align-items: center; box-sizing: border-box; height: 100%;
+  padding: 0 8px 0 12px; gap: 6px; border-radius: 999px; background: var(--chat-raised); cursor: grab;
+}
+#composer[data-view="compact"] #compose-input { height: 30px; padding: 4px 2px; }
+#composer[data-view="compact"] #compose-input::placeholder { color: var(--chat-muted); }
+@media (prefers-reduced-motion: reduce) {
+  .glow, #companion[data-reacting="true"] #sprite { transition: none; animation: none !important; }
+}

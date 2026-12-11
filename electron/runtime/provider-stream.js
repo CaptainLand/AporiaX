@@ -1,4 +1,5 @@
 import { compileProviderWire, normalizeNativeResponse } from "./native-provider-codec.js";
+import { createResponsesPrefixTracker } from "./responses-prefix-diagnostic.js";
 import { mergeTokenUsage, normalizeTokenUsage } from "./token-usage.js";
 import { beginRoleRequest, finishRoleRequest } from "./role-budget.js";
 import { providerChatEndpoint } from "../provider-config.js";
@@ -18,9 +19,16 @@ import { beginModelResponseDiagnostic } from "./model-response-diagnostics.js";
 import { createModelStreamProgress } from './model-stream-progress.js';
 import { estimateConversationTokens } from '../agent-context-core.js';
 import { cloudAuthRecoveryFor, isPreDispatchCloudAuthRejection } from '../../shared/cloud-auth-response.js';
+import { snapshotProviderKey } from './provider-key-rotation.js';
 
 const PROVIDER_MAX_ATTEMPTS = 3;
 const PROVIDER_TIMEOUT_MAX_ATTEMPTS = 2;
+const PRECONNECT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]);
+
+function transportCauseCode(error) {
+  const code = error?.cause?.code;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : null;
+}
 
 function isProviderTimeoutError(error) {
   return (
@@ -227,8 +235,12 @@ export async function callModelProvider({
   onEvent,
   requestTrace = {},
   maxAttempts = PROVIDER_MAX_ATTEMPTS,
+  responsesPrefixTracker = null,
 }) {
   assertLocalControlActive();
+  if (provider.kind === 'openai-compatible' && provider.readApiKey) {
+    provider = await snapshotProviderKey(provider, currentLoopRequestIdentity(), signal);
+  }
   body = compileModelRequest(body);
   const identity = provider.kind === "aporia-cloud" ? currentLoopRequestIdentity() : null;
   body = await prepareCloudWindDown(provider, body, identity, onEvent, signal);
@@ -313,10 +325,13 @@ export async function callModelProvider({
   let attemptUsage = null;
   // Personal plan requests have no cross-app idempotency receipt. Never replay
   // an ambiguous/partially streamed request or silently switch billing routes.
-  const attemptLimit = provider.kind === 'chatgpt-personal' ? 1 : Math.max(1, Math.min(PROVIDER_MAX_ATTEMPTS, Number.isInteger(maxAttempts) ? maxAttempts : PROVIDER_MAX_ATTEMPTS));
+  const personal = provider.kind === "chatgpt-personal";
+  const limit = Math.max(1, Math.min(PROVIDER_MAX_ATTEMPTS, Number.isInteger(maxAttempts) ? maxAttempts : PROVIDER_MAX_ATTEMPTS));
+  const attemptLimit = personal ? Math.min(2, limit) : limit;
   for (let attempt = 1; attempt <= attemptLimit; attempt += 1) {
     const budgetTicket = await beginRoleRequest(body);
     const started = performance.now();
+    let prefixComparison = null;
     onEvent?.({ type: "response.attempt.started", attempt });
     try {
       let result;
@@ -326,6 +341,11 @@ export async function callModelProvider({
         signal,
         onEvent,
         cloudTrace,
+        ...(personal && responsesPrefixTracker ? { observePrefixWire: wire => {
+          const requestScope = String(currentLoopRequestIdentity()?.scopeId || requestTrace?.agentId || 'main');
+          const prefixScope = requestScope.startsWith('rolling-summary:') ? 'rolling-summary' : requestScope;
+          prefixComparison = responsesPrefixTracker.compare(wire, prefixScope);
+        } } : {}),
       }); } catch(error) {
         if (provider.kind === 'aporia-cloud' && error.status === 401 && error.cloudAuthRecovery?.refresh === 'ready' && !error.cloudAuthRecovery.replayed) {
           result = await recoverCloudAuthentication(error);
@@ -342,8 +362,10 @@ export async function callModelProvider({
         }
       }
       await finishRoleRequest(budgetTicket, result.usage);
+      prefixComparison?.commit();
       onEvent?.({ type: "response.attempt.completed", attempt, durationMs: performance.now() - started,
-        status: "completed", usage: result.usage, finishReason: result.finishReason });
+        status: "completed", usage: result.usage, finishReason: result.finishReason,
+        ...(prefixComparison ? { cachePrefix: prefixComparison.report } : {}) });
       attemptUsage = mergeTokenUsage(attemptUsage, result.usage);
       const completed = { ...result, attemptUsage };
       await rememberCloudResult(identity, completed);
@@ -357,9 +379,19 @@ export async function callModelProvider({
       attemptUsage = mergeTokenUsage(attemptUsage, error.usage);
       error.attemptUsage = attemptUsage;
       error.category = providerErrorCategory(error);
-      if (provider.kind === 'chatgpt-personal') Object.assign(error, { retryable: false, noAutomaticRetry: true, safeToRepair: false });
+      const transportCode = error.category === "transport" ? transportCauseCode(error) : null;
+      const reconnect = personal && error.requestNeverConnected === true && PRECONNECT_CODES.has(transportCode) &&
+        !error.noAutomaticRetry && !error.partialMessage && !error.usage && !(Number(error.status) > 0);
+      if (personal) {
+        // The retry below belongs to this inference request only. Outer task
+        // recovery and final-reply fallback must not replay personal inference.
+        Object.assign(error, { retryable: false, noAutomaticRetry: true, safeToRepair: false });
+        if (transportCode && !error.code) error.code = transportCode;
+      }
       onEvent?.({ type: "response.attempt.completed", attempt, durationMs: performance.now() - started,
         status: "failed", category: error.category, usage: error.usage || null,
+        ...(prefixComparison ? { cachePrefix: prefixComparison.report } : {}),
+        ...(transportCode ? { transportCode, requestNeverConnected: error.requestNeverConnected === true } : {}),
         ...(provider.kind === 'aporia-cloud' && error.category === 'authorization' ? {
           authStage: error.cloudPreDispatchAuthRejected ? 'before-dispatch'
             : /^DESKTOP_ACCOUNT_(SIGNED_OUT|CHANGED)$/.test(error.code) ? 'desktop-session' : 'unconfirmed',
@@ -372,10 +404,10 @@ export async function callModelProvider({
         : PROVIDER_MAX_ATTEMPTS);
       if (
         signal?.aborted ||
-        (runtimeRunControl() && isTemporaryNetworkError(error)) ||
-        !error?.retryable ||
-        ["quota", "authorization", "context", "request-size", "output-limit", "tool-protocol"].includes(error.category) ||
-        attempt >= maxAttempts
+        attempt >= maxAttempts ||
+        (personal ? !reconnect : (runtimeRunControl() && isTemporaryNetworkError(error)) ||
+          !error?.retryable ||
+          ["quota", "authorization", "context", "request-size", "output-limit", "tool-protocol"].includes(error.category))
       ) {
         throw error;
       }
@@ -393,7 +425,7 @@ export async function callModelProvider({
         attempt: attempt + 1,
         maxAttempts,
         delayMs,
-        reason: error.message,
+        reason: reconnect ? `连接尚未建立（${transportCode}），正在重连。` : error.message,
         provider: provider.name,
       });
       try { await waitForAbortableDelay(delayMs, signal); }
@@ -410,6 +442,7 @@ export function createOpenAICompatibleProvider({
   model,
   onEvent,
 }) {
+  const responsesPrefixTracker = config.kind === 'chatgpt-personal' ? createResponsesPrefixTracker() : null;
   return Object.freeze({
     id: config.id,
     kind: config.kind,
@@ -432,6 +465,7 @@ export function createOpenAICompatibleProvider({
         signal,
         requestTrace,
         maxAttempts,
+        responsesPrefixTracker,
         onEvent:
           typeof onStreamEvent === "function"
             ? onStreamEvent
@@ -464,6 +498,7 @@ export async function callModelProviderOnce({
   recoveryOptions = {},
   replay,
   cloudAuthRecoveryAttempt = false,
+  observePrefixWire,
 }) {
   throwIfAborted(signal);
   // All callers, including subagents and side chat, share this last boundary.
@@ -517,6 +552,11 @@ export async function callModelProviderOnce({
   onEvent?.({ type: 'response.progress', ...progress.waiting() });
 
   try {
+    // Observe the exact provider wire shape, not the intermediate messages.
+    // This is local-only and cannot block inference or add any request fields.
+    if (!replay && observePrefixWire) {
+      try { observePrefixWire(wire); } catch { /* diagnostic only */ }
+    }
     const response = replay || await fetchProviderResponse(provider, {
       method: "POST",
       headers: {
@@ -795,7 +835,7 @@ export async function callModelProviderOnce({
     if (error instanceof TypeError) {
       error.retryable = !receivedStreamBytes;
       error.requestNeverConnected = !receivedHeaders && !replay && !receivedStreamBytes && !observedModelData &&
-        ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(error.cause?.code);
+        PRECONNECT_CODES.has(transportCauseCode(error));
     }
     throw error;
   } finally {

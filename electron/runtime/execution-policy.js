@@ -21,6 +21,43 @@ export function hasShellComposition(command, platform = process.platform) {
 
 export const isShellDeletion = command => /^\s*(?:rm|rmdir|rd|del|erase|remove-item|unlink|rmtree|rimraf)(?:\.[a-z]+)?(?:\s|$)/i.test(String(command || ''));
 
+// A task can authorize a chain of ordinary commands, not arbitrary shell
+// expansion, grouping, or file redirection. Preserve the actual shell syntax
+// and inspect every leg before any leg can run.
+export function workspaceAutomationSegments(command, platform = process.platform) {
+  const source = String(command || '').trim();
+  const segments = [];
+  let quote = '', start = 0;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i], next = source[i + 1];
+    if (/[\r\n\0]/.test(ch)) return null;
+    if (platform === 'win32') {
+      if (ch === '^' || (ch === '%' && /%[^%]+%/.test(source.slice(i))) || (ch === '!' && /![^!]+!/.test(source.slice(i)))) return null;
+    } else if (quote !== "'") {
+      if (ch === '\\' || ch === '`' || ch === '$') return null;
+    }
+    if (quote) { if (ch === quote) quote = ''; continue; }
+    if (ch === '"' || (platform !== 'win32' && ch === "'")) { quote = ch; continue; }
+    if (/[<>()]/.test(ch) || (ch === ';' && platform === 'win32')) return null;
+    const width = ch === '&' && next === '&' || ch === '|' && next === '|' ? 2 : ch === '|' || ch === ';' ? 1 : 0;
+    if (!width) { if (ch === '&') return null; continue; }
+    const segment = source.slice(start, i).trim();
+    if (!segment) return null;
+    segments.push(segment);
+    i += width - 1;
+    start = i + 1;
+  }
+  const final = source.slice(start).trim();
+  if (quote || !final) return null;
+  return [...segments, final];
+}
+
+export function normalizeTaskWindowsCommand(command) {
+  // Bare program names only. An absolute user-controlled executable is not
+  // equivalent to the configured command family.
+  return String(command || '').replace(/^(git|node|npm|pnpm|yarn|bun|python3?|pytest|cargo|go)(?:\.exe|\.cmd)(?=\s)/i, '$1');
+}
+
 const RULES = Object.freeze([
   {
     action: "deny",
@@ -28,10 +65,10 @@ const RULES = Object.freeze([
     category: "system-destructive",
     reason: "The command can destructively target the host system or storage.",
     patterns: [
-      /(?:^|[;&|]\s*)rm\s+-[^\n]*r[^\n]*f[^\n]*(?:\/|~|\$HOME)(?:\s|$)/i,
-      /(?:^|[;&|]\s*)(?:mkfs(?:\.[\w-]+)?|format)(?:\s|$)/i,
-      /(?:^|[;&|]\s*)(?:shutdown|reboot|poweroff)(?:\s|$)/i,
-      /(?:^|[;&|]\s*)(?:diskpart|bcdedit)(?:\s|$)/i,
+      /(?:^|[;&|]\s*)rm(?:\.exe)?\s+(?:-[^\s]*r[^\s]*f[^\s]*|-[^\s]*f[^\s]*r[^\s]*|-r\s+-f|-f\s+-r)(?:\s+[^\n]*?)?\s+['"]?(?:\/+\*?|~(?:\/\*?)?|\$HOME(?:\/\*?)?|[a-z]:[\\/]+\*?)['"]?(?:\s|$|[;&|])/i,
+      /(?:^|[;&|]\s*)(?:mkfs(?:\.[\w-]+)?|format(?:\.com|\.exe)?)(?:\s|$)/i,
+      /(?:^|[;&|]\s*)(?:shutdown|reboot|poweroff)(?:\.exe)?(?:\s|$)/i,
+      /(?:^|[;&|]\s*)(?:diskpart|bcdedit)(?:\.exe)?(?:\s|$)/i,
     ],
   },
   {
@@ -40,12 +77,12 @@ const RULES = Object.freeze([
     category: "remote-write",
     reason: "The command writes to a remote service or publishes external state.",
     patterns: [
-      /\bgit\s+push\b/i,
-      /\bgh\s+pr\s+(?:create|merge|close|reopen)\b/i,
-      /\bgh\s+release\s+(?:create|delete|edit)\b/i,
-      /\b(?:npm|pnpm|yarn|bun)\s+(?:publish|deploy)\b/i,
-      /^\s*(?:npm|pnpm|yarn|bun)\s+(?:--ignore-scripts\s+)?run\s+['"]?(?:deploy|publish)(?:[:\s'"-]|$)/i,
-      /\bdocker\s+push\b/i,
+      /\bgit(?:\.exe)?\s+push\b/i,
+      /\bgh(?:\.exe)?\s+pr\s+(?:create|merge|close|reopen)\b/i,
+      /\bgh(?:\.exe)?\s+release\s+(?:create|delete|edit)\b/i,
+      /\b(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe))?\s+(?:publish|deploy)\b/i,
+      /(?:^|[;&|]\s*)(?:npm|pnpm|yarn|bun)(?:\.(?:cmd|exe))?\s+(?:--ignore-scripts\s+)?run\s+['"]?(?:deploy|publish)(?:[:\s'"-]|$)/i,
+      /\bdocker(?:\.exe)?\s+push\b/i,
     ],
   },
   {
@@ -54,13 +91,13 @@ const RULES = Object.freeze([
     category: "destructive-workspace",
     reason: "The command can discard, delete, or rewrite workspace state.",
     patterns: [
-      /\bgit\s+reset\s+--hard\b/i,
-      /\bgit\s+clean\s+[^\n]*(?:-[^\s]*f|--force)\b/i,
-      /\bgit\s+branch\s+-D\b/,
-      /\bgit\s+(?:checkout|restore)\s+--?\s*\.?\s*$/im,
-      /(?:^|[;&|]\s*)rm\s+-[^\n]*r[^\n]*f\b/i,
-      /(?:^|[;&|]\s*)(?:rmdir|rd)\s+\/s\b/i,
-      /(?:^|[;&|]\s*)del\s+[^\n]*\/s\b/i,
+      /\bgit(?:\.exe)?\s+reset\s+--hard\b/i,
+      /\bgit(?:\.exe)?\s+clean\s+[^\n]*(?:-[^\s]*f[^\s]*|--force)(?:\s|$|[;&|])/i,
+      /\bgit(?:\.exe)?\s+branch\s+-D\b/,
+      /\bgit(?:\.exe)?\s+(?:checkout|restore)\s+--?\s*\.?\s*(?:$|[;&|])/im,
+      /(?:^|[;&|]\s*)rm(?:\.exe)?\s+(?:-[^\s]*r[^\s]*f[^\s]*|-[^\s]*f[^\s]*r[^\s]*|-r\s+-f|-f\s+-r)(?:\s|$|[;&|])/i,
+      /(?:^|[;&|]\s*)(?:rmdir|rd)(?:\.exe)?\s+[^\n]*\/s\b/i,
+      /(?:^|[;&|]\s*)del(?:\.exe)?\s+[^\n]*\/s\b/i,
       /\bRemove-Item\b[^\n]*(?:-Recurse|-Force)/i,
     ],
   },

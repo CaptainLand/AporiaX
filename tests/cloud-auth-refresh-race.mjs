@@ -10,8 +10,14 @@ import { createAporiaCloudProvider } from '../electron/provider-config.js';
 import { createLoopRequestIdentity, withLoopRequestIdentity } from '../electron/runtime/cloud-request-identity.js';
 
 const directory = await mkdtemp(join(tmpdir(), 'aporia-cloud-auth-'));
+let connectionGate;
 const options = { apiBaseUrl: 'https://api.example.invalid', webBaseUrl: 'https://web.example.invalid',
-  modelGatewayBaseUrl: 'https://gateway.example.invalid', endpointManifest: join(directory, 'missing') };
+  modelGatewayBaseUrl: 'https://gateway.example.invalid', endpointManifest: join(directory, 'missing'),
+  async ensureConnection() {
+    const gate = connectionGate;
+    connectionGate = null;
+    if (gate) await gate();
+  } };
 const endpoints = loadCloudEndpoints(options, {});
 const previousFetch = globalThis.fetch, wallClock = Date.now;
 globalThis.__authTestElectron = { app: { getPath: () => directory, getVersion: () => 'fixture' }, shell: {},
@@ -30,11 +36,13 @@ const start = new Promise(resolve => { accepted = resolve; });
 const release = new Promise(resolve => { later = resolve; });
 let mode = 'race';
 let e2eRejectedGeneration;
+let historyRejectedGeneration = 1;
 const posts = [];
 globalThis.fetch = async (url, init = {}) => {
   const address = new URL(url);
   assert(address.hostname.endsWith('.example.invalid'));
   const path = address.pathname, headers = new Headers(init.headers), token = headers.get('Authorization');
+  assert.equal(init.cache, 'no-store', 'account and gateway traffic must not reuse cached authorization responses');
   if (path === '/auth/refresh') {
     assert.equal(JSON.parse(init.body).refreshToken, 'fixture-refresh-' + generation);
     if (mode === 'refresh-failed') return Response.json({ error: 'REFRESH_UNAVAILABLE' }, { status: 503 });
@@ -42,7 +50,8 @@ globalThis.fetch = async (url, init = {}) => {
     return Response.json({ accessToken: 'fixture-access-' + generation, refreshToken: 'fixture-refresh-' + generation,
       accessExpiresAt: new Date(Date.now() + 15 * 60_000).toISOString() });
   }
-  if (path === historyPath) return token === 'Bearer fixture-access-1' ? Response.json(auth, { status: 401 }) : Response.json({ ok: true });
+  if (path === historyPath) return token === 'Bearer fixture-access-' + historyRejectedGeneration
+    ? Response.json(auth, { status: 401 }) : Response.json({ ok: true });
   if (path === '/v1/chat/completions') {
     posts.push({ token, key: headers.get('Idempotency-Key'), body: init.body });
     if (mode === 'race' && token === 'Bearer fixture-access-1') {
@@ -86,6 +95,23 @@ try {
   assert.deepEqual(posts.map(item => item.token), ['Bearer fixture-access-1', 'Bearer fixture-access-2']);
   assert.ok(posts[0].key && posts[0].key === posts[1].key, 'one logical request / same idempotency key');
 
+  mode = 'healthy';
+  assert.equal((await runtime.refresh()).status, 'authenticated');
+  assert.equal(generation, 2, 'refreshing panel data must not rotate the healthy model credential');
+  let unblockAccount, reachedAccount;
+  const blockedAccount = new Promise(resolve => { reachedAccount = resolve; });
+  connectionGate = () => new Promise(resolve => { unblockAccount = resolve; reachedAccount(); });
+  const panel = runtime.refresh();
+  await Promise.race([blockedAccount, panel.then(() => { throw Error('missing connection race'); })]);
+  historyRejectedGeneration = generation;
+  try {
+    const refreshedHistory = await runtime.fetchModelGateway(historyPath);
+    assert.equal(refreshedHistory.status, 200);
+    await refreshedHistory.json();
+  } finally { unblockAccount(); }
+  assert.equal((await panel).status, 'authenticated', 'account requests select the credential after the connection wait');
+  assert.equal(generation, 3);
+
   for (mode of ['ambiguous', 'has-receipt']) {
     const count = posts.length, before = generation;
     const response = await send(); assert.equal(response.status, 401);
@@ -127,10 +153,10 @@ try {
   mode = 'end-to-end';
   e2eRejectedGeneration = generation;
   const config = { ...createAporiaCloudProvider(options.modelGatewayBaseUrl), authenticatedFetch: (path, init) => runtime.fetchModelGateway(path, init) };
-  const stages = [], firstPost = posts.length;
+  const stages = [], authEvents = [], firstPost = posts.length;
   const infer = (scope, content) => withLoopRequestIdentity(createLoopRequestIdentity(scope), () => callModelProvider({
     provider: config, body: { model, messages: [{ role: 'user', content }] }, signal: AbortSignal.timeout(5000),
-    onEvent: event => { if (event.type === 'response.cloud.auth') stages.push(event.stage); },
+    onEvent: event => { if (event.type === 'response.cloud.auth') { stages.push(event.stage); authEvents.push(event); } },
   }));
   assert.equal((await infer('auth-retry', 'first')).message.content, 'resumed');
   assert.equal(generation, e2eRejectedGeneration + 1);
@@ -138,6 +164,10 @@ try {
   assert.equal(original.key, sameRequest.key);
   assert.equal(original.body, sameRequest.body);
   assert.deepEqual(stages, ['refreshing', 'reconciling', 'retrying', 'recovered']);
+  assert.equal(authEvents[0].httpStatus, 401);
+  assert.equal(authEvents[0].rejection, 'unconfirmed');
+  assert.ok(Number.isFinite(authEvents[0].credentialAgeMs) && authEvents[0].credentialAgeMs >= 0);
+  assert.doesNotMatch(JSON.stringify(authEvents), /fixture-access|fixture-refresh/);
   assert.equal((await infer('auth-follow-up', 'next sentence')).message.content, 'resumed');
   assert.equal(posts.length, firstPost + 3);
   assert.equal(generation, e2eRejectedGeneration + 1);

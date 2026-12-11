@@ -94,4 +94,13 @@ assert.equal(
   "deny",
 );
 
+for (const cmd of ["rm -rf /*", "rm -rf ~", "rm -rf $HOME", "rm -rf C:\\"]) {
+  assert.equal(classifyCommandPermission(cmd, { executionMode: "direct" }).action, "deny", cmd);
+}
+for (const cmd of ["rm -rf dist/", "rm -rf ./tmp/cache/"]) {
+  const decision = classifyCommandPermission(cmd, { executionMode: "direct" });
+  assert.equal(decision.action, "ask", cmd);
+  assert.equal(decision.category, "destructive-workspace", cmd);
+}
+
 console.log("execution policy smoke: PASS");

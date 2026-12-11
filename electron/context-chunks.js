@@ -11,11 +11,26 @@ export function initializeChunkSchema(database) {
   );`);
 }
 
+const CHUNK_STATEMENTS = new WeakMap();
+function chunkStatement(database, sql) {
+  let cache = CHUNK_STATEMENTS.get(database);
+  if (!cache) {
+    cache = new Map();
+    CHUNK_STATEMENTS.set(database, cache);
+  }
+  let statement = cache.get(sql);
+  if (!statement) {
+    statement = database.prepare(sql);
+    cache.set(sql, statement);
+  }
+  return statement;
+}
+
 export function storeBytes(database, bytes) {
   if (bytes.length > MAX_BYTES) throw new Error("RUN_CONTEXT_TOO_LARGE: decoded data exceeds 256 MiB.");
   const hashes = [];
-  const find = database.prepare("SELECT bytes FROM context_chunks WHERE hash = ?");
-  const insert = database.prepare("INSERT OR IGNORE INTO context_chunks(hash, bytes, payload) VALUES (?, ?, ?)");
+  const find = chunkStatement(database, "SELECT bytes FROM context_chunks WHERE hash = ?");
+  const insert = chunkStatement(database, "INSERT OR IGNORE INTO context_chunks(hash, bytes, payload) VALUES (?, ?, ?)");
   for (let offset = 0; offset < bytes.length; offset += CHUNK_BYTES) {
     const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
     const hash = digest(chunk);
@@ -38,8 +53,9 @@ export function loadByteRange(database, record, start, end) {
   if (start === end) return Buffer.alloc(0);
   const first = Math.floor(start / CHUNK_BYTES);
   const last = Math.ceil(end / CHUNK_BYTES);
+  const selectChunk = chunkStatement(database, "SELECT bytes, payload FROM context_chunks WHERE hash = ?");
   const parts = record.hashes.slice(first, last).map((hash, index) => {
-    const row = database.prepare("SELECT bytes, payload FROM context_chunks WHERE hash = ?").get(hash);
+    const row = selectChunk.get(hash);
     if (!row) throw new Error("RUN_CONTEXT_CORRUPT: missing content chunk");
     const bytes = gunzipSync(row.payload, { maxOutputLength: CHUNK_BYTES });
     const expected = Math.min(CHUNK_BYTES, record.bytes - (first + index) * CHUNK_BYTES);
@@ -71,6 +87,9 @@ export function thawContext({json, texts}) {
 // References are published only AFTER commit, scoped to a database handle.
 // A second connection changing the DB or an eviction just makes this a miss.
 const caches = new WeakMap();
+export function clearContextMemo(db) {
+  if (db) caches.delete(db);
+}
 export function contextMemo(db) {
   const version = db.prepare('PRAGMA data_version').get().data_version;
   let cache = caches.get(db);

@@ -919,19 +919,25 @@ export class AporiaXMcpRuntime {
 
   // Local native evidence shares the task-owned pager. No MCP server is called,
   // no user path is accepted, and Builder-only tool sets remain unchanged.
-  async retainNativeResult(result) {
+  async retainNativeResult(result, { archiveAbove = 16_000, projectArchived } = {}) {
     if (this.#permissionMode === "builder-write" || !this.#resultStore.persistent ||
         !result || typeof result !== "object" || result.resultRef) return result;
     const text = JSON.stringify(result);
-    if (text.length <= 16_000 || text.length > 1_000_000) return result;
+    if (text.length <= archiveAbove || text.length > 1_000_000) return result;
     const key = createHash("sha256").update(text).digest("hex");
     let resultRef = this.#nativeResultRefs.get(key);
     if (!resultRef) {
-      resultRef = await this.#resultStore.put(text);
+      try { resultRef = await this.#resultStore.put(text); }
+      catch (error) {
+        if (!projectArchived) throw error;
+        // Optional receipt compression must not turn a completed command into a failure.
+        return result;
+      }
       this.#nativeResultRefs.set(key, resultRef);
       if (this.#nativeResultRefs.size > 128) this.#nativeResultRefs.delete(this.#nativeResultRefs.keys().next().value);
     }
-    return { ...result, resultRef };
+    const retained = { ...result, resultRef };
+    return projectArchived && resultRef?.id ? projectArchived(retained) : retained;
   }
 
   async #modelResult(result) {

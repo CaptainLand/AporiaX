@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>AporiaX</title>
+  <link rel="stylesheet" href="pet.css">
+  <script src="pet.js" defer></script>
+</head>
+<body>
+  <div id="reaction" role="status" hidden></div>
+  <button id="companion" data-state="idle" type="button" aria-label="打开 AporiaX">
+    <span class="glow" aria-hidden="true"></span>
+    <img id="sprite" src="aporia-idle.png" alt="" draggable="false">
+    <span id="badge" aria-hidden="true" hidden></span>
+  </button>
+  <button id="dock-handle" type="button" aria-label="展开 AporiaX" hidden></button>
+  <section id="composer" aria-label="AporiaX 对话" hidden>
+    <div id="chat-scroll" class="chat-scroll" tabindex="0">
+      <div id="chat-welcome">
+        <strong id="chat-hello"></strong>
+      </div>
+      <div id="chat-thread" role="log"></div>
+    </div>
+    <form id="compose-form">
+      <p id="compose-status" role="status" hidden></p>
+      <div class="compose-box">
+        <textarea id="compose-input" rows="2" spellcheck="false"></textarea>
+        <div class="compose-actions">
+          <div class="compose-window-actions">
+            <button id="compose-reset" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 1 2.7 6.4M3 12V6m0 6h6"/></svg></button>
+            <button id="compose-close" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+          </div>
+          <button id="compose-stop" type="button" hidden></button>
+          <button id="compose-send" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="send-icon" d="M12 19V5m-6 6 6-6 6 6"/>
+            <path class="close-icon" d="m7 7 10 10M17 7 7 17"/>
+          </svg></button>
+        </div>
+      </div>
+    </form>
+  </section>
+</body>
+</html>

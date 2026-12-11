@@ -1,0 +1,15 @@
+.creative-plugins-settings h3 { margin: 0; color: var(--text-1); font-size: 20px; font-weight: 600; letter-spacing: -.4px; }
+.creative-plugins-settings p { margin: 5px 0 0; color: var(--text-2); line-height: 1.55; }
+.creative-plugins-settings > header p { font-size: 12px; }
+.creative-plugins-list { display: grid; gap: 9px; margin: 19px 0 0; padding: 0; list-style: none; }
+.creative-plugin-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 14px; border-radius: 16px; background: var(--gray-2); }
+.creative-plugin-icon { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 10px; background: var(--gray-3); color: var(--text-2); }
+.creative-plugin-name { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
+.creative-plugin-name strong { font-size: 13px; font-weight: 550; color: var(--text-1); }
+.creative-plugin-name span { padding: 2px 6px; border-radius: 6px; background: var(--accent-3); color: var(--accent-11); font-size: 10px; }
+.creative-plugin-copy p { font-size: 11px; overflow-wrap: anywhere; }
+.creative-plugin-row > .switch:focus-visible { outline: 2px solid var(--accent-8); outline-offset: 3px; }
+@media (max-width: 620px) {
+  .creative-plugin-row { padding: 11px; gap: 9px; }
+  .creative-plugin-icon { width: 27px; height: 27px; }
+}

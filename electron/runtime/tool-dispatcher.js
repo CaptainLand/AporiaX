@@ -102,28 +102,32 @@ async function dispatchTool({
   const previewAction = handsFree && AUTOMATIC_PREVIEW_TOOLS.has(toolName) && executeContext.browserPresentationAllowed !== false
     ? executeContext.browserRuntime?.bindAutomaticPreviewAction?.(toolName) : null;
   const automaticPreviewAction = typeof previewAction === 'function' ? previewAction : null;
-  let workspaceScript = null;
-  if (handsFree && ['run_command', 'start_process'].includes(toolName) && !decision.backend.osIsolation && typeof input.command === 'string' && !hasShellComposition(input.command)) {
+  let workspaceScripts = [];
+  const hostCommand = ['run_command', 'start_process'].includes(toolName) && !decision.backend.osIsolation && typeof input.command === 'string';
+  if (handsFree && approvalMode !== APPROVE_ALL_MODE && hostCommand && !hasShellComposition(input.command)) {
     const match = /^\s*(node|python(?:3)?)(?:\.exe)?\s+(?:"([^"$]+)"|'([^'$]+)'|([\p{L}\p{M}\p{N}_.\-/\\]+))(?:\s|$)/iu.exec(input.command);
     const script = match && (match[2] || (process.platform !== 'win32' && match[3]) || match[4]);
     const extension = match && (/^node$/i.test(match[1]) ? /\.(?:mjs|cjs|js)$/i : /\.py$/i);
     if (script && extension.test(script) && !/^[-/\\]|:/.test(script)) {
-      workspaceScript = { path: script, cwd: input.cwd || '.' };
-      await verifyWorkspaceScript();
+      workspaceScripts = [script];
+      await verifyWorkspaceScripts();
     }
   }
-  async function verifyWorkspaceScript() {
-    if (!workspaceScript) return;
+  async function verifyWorkspaceScripts() {
+    if (!workspaceScripts.length) return;
     await withWorkspaceOnlyFileAccess(async () => {
       const root = executeContext.workspaceRoot;
-      const cwd = await verifyNativeFileTarget(root, workspaceScript.cwd);
-      const target = await verifyNativeFileTarget(root, nativeFilePath(cwd, workspaceScript.path));
-      if (!(await lstat(target)).isFile()) throw new Error('Expected a regular workspace script entry file.');
+      const cwd = await verifyNativeFileTarget(root, input.cwd || '.');
+      for (const script of workspaceScripts) {
+        const target = await verifyNativeFileTarget(root, nativeFilePath(cwd, script));
+        if (!(await lstat(target)).isFile()) throw new Error('Expected a regular workspace script entry file.');
+      }
     });
   }
   const separateReason = handsFree
     ? (nativeToolWritesOutsideWorkspace(toolName, input, executeContext.workspaceRoot) && 'Writing outside the workspace requires separate authorization.') ||
-      approveAllNativeBlockReason(toolName, input, decision, { workspaceArchive, automaticPreviewAction, workspaceScript }) : '';
+      approveAllNativeBlockReason(toolName, input, decision, { approvalMode, workspaceArchive, automaticPreviewAction,
+        workspaceScript: approvalMode !== APPROVE_ALL_MODE && workspaceScripts.length > 0 }) : '';
   if (approvalMode === APPROVE_ALL_MODE && separateReason) throw approvalSkippedError(separateReason);
   let deletionGrant = null;
   let rememberedDeletion = false;
@@ -198,9 +202,9 @@ async function dispatchTool({
   const result = await executeDurableTool(toolName, input, async () => {
     // Revalidate after human approval/durable reconciliation; neither can
     // broaden the client grant or authorize a newly redirected symlink.
-    await assertLocalControlTool({ toolName, input, workspaceRoot: executeContext.workspaceRoot, count: false });
-    await assertNativeFileTool({ toolName, input, workspaceRoot: executeContext.workspaceRoot });
-    await verifyWorkspaceScript().catch(error => { throw markToolPreflightFailure(error); });
+    await assertLocalControlTool({ toolName, input, workspaceRoot: executeContext.workspaceRoot, count: false }).catch(error => { throw markToolPreflightFailure(error); });
+    await assertNativeFileTool({ toolName, input, workspaceRoot: executeContext.workspaceRoot }).catch(error => { throw markToolPreflightFailure(error); });
+    await verifyWorkspaceScripts().catch(error => { throw markToolPreflightFailure(error); });
     if (rememberedDeletion) {
       const latest = await prepareFileDeletion(executeContext.workspaceRoot, input, { signal });
       if ((await deletionScope(latest).catch(() => null))?.id !== deletionGrant.id)
@@ -247,7 +251,9 @@ export function projectNativeToolCatalog({
       executionMode: decision.executionMode,
       warning:
         isHandsFreeApproval(approvalMode)
-          ? 'Ordinary workspace commands are automatic; protected operations ' + (approvalMode === APPROVE_ALL_MODE ? 'are skipped.' : 'require confirmation.')
+          ? approvalMode === APPROVE_ALL_MODE
+            ? 'Blacklist mode: workspace commands run without additional approval, except blacklisted high-risk destructive or remote-publishing commands. Existing permission and isolation boundaries still apply.'
+            : 'Ordinary workspace commands are automatic; protected operations require confirmation.'
           : backend.mode === "direct"
           ? "Direct execution uses the real workspace and host authority. Only recognized low-risk commands may auto-run; unknown commands require approval."
           : backend.mode === "isolated"

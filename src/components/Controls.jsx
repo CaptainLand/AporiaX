@@ -60,12 +60,14 @@ export function Switch({ checked, onChange, label, disabled = false }) {
 
 export function SegmentedControl({ value, onChange, options, ariaLabel }) {
   return (
-    <div className="segmented-control" aria-label={ariaLabel}>
+    <div className="segmented-control" role={ariaLabel ? "group" : undefined} aria-label={ariaLabel}>
       {options.map((option) => (
         <button
           type="button"
           key={option.value}
           className={value === option.value ? "active" : ""}
+          aria-pressed={value === option.value}
+          disabled={option.disabled}
           onClick={() => onChange(option.value)}
         >
           {option.label}

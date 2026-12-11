@@ -364,8 +364,8 @@ export async function runSubagentTask(options = {}) {
       let { message } = completion;
       const { usage, requestConversation } = completion;
       recordProviderUsage(tokenAccounting, usage, requestConversation);
-      usageTotal = mergeTokenUsage(usageTotal, completion.attemptUsage || usage);
-      options.onUsage?.(completion.attemptUsage || usage);
+      if (!completion.usageAccounted) usageTotal = mergeTokenUsage(usageTotal, completion.attemptUsage || usage);
+      if (!completion.usageAccounted) options.onUsage?.(completion.attemptUsage || usage);
       // Steering discards obsolete actions, not the usage already incurred to
       // generate them. Failed attempts are accounted separately by the callback.
       if (completion.interrupted) continue;

@@ -1178,6 +1178,10 @@ async function runOrchestratedHarness(options) {
           afterSnapshot &&
           !beforeSnapshot.truncated &&
           !afterSnapshot.truncated &&
+          (beforeSnapshot.skippedFiles || 0) === 0 &&
+          (afterSnapshot.skippedFiles || 0) === 0 &&
+          (finalResult?.anchor?.skippedFiles || 0) === 0 &&
+          finalResult?.anchor?.snapshotComplete !== false &&
           !snapshotWarning,
       ),
       warning:

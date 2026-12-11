@@ -1,7 +1,13 @@
-import { classifyCommandPermission, hasShellComposition, isShellDeletion } from './execution-policy.js';
+import { classifyCommandPermission, hasShellComposition, isShellDeletion, normalizeTaskWindowsCommand, workspaceAutomationSegments } from './execution-policy.js';
 import { APPROVE_ALL_MODE } from '../../shared/approval-modes.js';
 
-export const APPROVE_ALL_GUIDANCE = 'Always allow automatically runs ordinary workspace builds, tests, previews and packaging. Actions needing separate authorization are skipped; do not reroute them through the shell, MCP or another Agent. Use present_to_user on workspace HTML for a run-owned interactive preview; use standalone Compress-Archive for workspace ZIP/OSK in Direct/Safe and delete_file for recoverable deletion. Continue other work and report consequential skips.';
+export const APPROVE_ALL_GUIDANCE = 'Always allow uses a blacklist for this task: workspace commands, installs, scripts, command chains, previews and packaging run automatically; only blacklisted high-risk commands (system-destructive, remote publishing/pushing, irreversible recursive deletion or Git resets) and protected tools are blocked. Do not route protected operations through the shell, MCP or another agent. Report consequential skips.';
+
+export const APPROVE_ALL_BLOCKED_COMMAND_CATEGORIES = Object.freeze(new Set([
+  'system-destructive',
+  'remote-write',
+  'destructive-workspace',
+]));
 
 const PROTECTED_TOOLS = new Set([
   'manage_agent_role', 'install_workspace_skill', 'lsp_install', 'git_remote_add',
@@ -25,20 +31,55 @@ export function nativeBackendBlockReason(toolName, backend) {
   return '';
 }
 
-export function approveAllNativeBlockReason(toolName, input, decision, { workspaceArchive, automaticPreviewAction, workspaceScript } = {}) {
+export function approveAllNativeBlockReason(toolName, input, decision, { approvalMode = APPROVE_ALL_MODE, workspaceArchive, automaticPreviewAction, workspaceScript, workspaceCommandProof } = {}) {
   const backendReason = nativeBackendBlockReason(toolName, decision.backend);
   if (backendReason) return backendReason;
   if (PROTECTED_TOOLS.has(toolName)) return 'This action requires separate authorization.';
   if (AUTOMATIC_PREVIEW_TOOLS.has(toolName) && !automaticPreviewAction) return 'Browser interaction outside a preview created by this run requires separate authorization.';
   if (toolName === 'run_command' || toolName === 'start_process') {
     if (toolName === 'run_command' && workspaceArchive && !decision.backend.osIsolation) return '';
-    if (isShellDeletion(input.command)) return 'Use delete_file for an exact workspace file with a recovery snapshot.';
     const policy = decision.commandPolicy || classifyCommandPermission(input.command, { executionMode: decision.backend.mode });
+    if (approvalMode === APPROVE_ALL_MODE) {
+      if (!String(input.command || '').trim()) return policy.reason;
+      if (policy.action === 'deny' || APPROVE_ALL_BLOCKED_COMMAND_CATEGORIES.has(policy.category)) return policy.reason;
+      return '';
+    }
+    if (isShellDeletion(input.command)) return 'Use delete_file for an exact workspace file with a recovery snapshot.';
+    if (workspaceCommandProof) return '';
     if (!decision.backend.osIsolation && hasShellComposition(String(input.command || ''))) return 'Shell chaining or expansion requires separate authorization.';
     if (workspaceScript) return '';
     if (policy.action !== 'allow' && policy.category !== 'project-script') return policy.reason;
   }
   return '';
+}
+
+function workspaceCommandScript(segment, platform) {
+  const direct = /^(node|python(?:3)?)(?:\.exe)?\s+(.*)$/i.exec(segment);
+  const powershell = /^(?:powershell|pwsh)(?:\.exe)?\s+(?:(?:-NoProfile|-NoLogo|-NonInteractive)\s+)*-File\s+(.*)$/i.exec(segment);
+  if (!direct && !powershell) return null;
+  const argument = /^(?:"([^"]+)"|'([^']+)'|([\p{L}\p{M}\p{N}_.\-/\\]+))(?:\s|$)/u.exec((direct || powershell)[direct ? 2 : 1]);
+  const script = argument && (argument[1] || (platform !== 'win32' && argument[2]) || argument[3]);
+  const extension = powershell ? /\.ps1$/i : /^node$/i.test(direct[1]) ? /\.(?:mjs|cjs|js)$/i : /\.py$/i;
+  return script && extension.test(script) && !/^[-/\\]|:/.test(script) ? script : null;
+}
+
+export function workspaceAutomationPlan(command, executionMode, platform = process.platform) {
+  const segments = workspaceAutomationSegments(command, platform);
+  if (!segments) return null;
+  const scripts = [];
+  for (const segment of segments) {
+    const normalized = platform === 'win32' ? normalizeTaskWindowsCommand(segment) : segment;
+    // Classify before recognizing a script path: path verification must not
+    // relax an explicitly protected command segment.
+    const policy = classifyCommandPermission(normalized, { executionMode });
+    if (policy.action === 'deny' || isShellDeletion(normalized)) return null;
+    if (policy.action === 'allow' || policy.category === 'project-script') continue;
+    if (!['direct-unknown', 'host-authority-unknown'].includes(policy.category)) return null;
+    const script = workspaceCommandScript(normalized, platform);
+    if (!script) return null;
+    scripts.push(script);
+  }
+  return { scripts };
 }
 
 // Only the native dispatcher can issue this proof, after enforcing the task

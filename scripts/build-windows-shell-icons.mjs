@@ -5,29 +5,35 @@ import { fileURLToPath } from 'node:url';
 // Windows desktop shortcut / taskbar / tray assets only.
 // Keep public/aporiax-icon*.png and the in-app branding unchanged.
 const buildDirectory = new URL('../build/', import.meta.url);
-const sourcePath = new URL('windows-shell-icon-source.png', buildDirectory);
-const sourceBytes = await readFile(sourcePath);
-// Some native decoders mistake embedded C2PA metadata for SVG content.
-// Exclude that ancillary chunk from the decoder input, not the saved original.
-const pngChunks = [sourceBytes.subarray(0, 8)];
-for (let offset = 8; offset < sourceBytes.length;) {
-  const length = sourceBytes.readUInt32BE(offset);
-  const end = offset + 12 + length;
-  if (end > sourceBytes.length) throw new Error('Invalid source PNG chunk');
-  if (sourceBytes.toString('ascii', offset + 4, offset + 8) !== 'caBX') {
-    pngChunks.push(sourceBytes.subarray(offset, end));
-  }
-  offset = end;
+const sourcePath = new URL('../electron/desktop-pet/aporia-idle.png', import.meta.url);
+const source = await loadImage(await readFile(sourcePath));
+const original = createCanvas(source.width, source.height).getContext('2d');
+original.drawImage(source, 0, 0);
+const rgba = original.getImageData(0, 0, source.width, source.height).data;
+let left = source.width, top = source.height, right = -1, bottom = -1;
+for (let y = 0; y < source.height; y++) for (let x = 0; x < source.width; x++) {
+  if (rgba[(y * source.width + x) * 4 + 3] < 8) continue;
+  left = Math.min(left, x); right = Math.max(right, x);
+  top = Math.min(top, y); bottom = Math.max(bottom, y);
 }
-const source = await loadImage(Buffer.concat(pngChunks));
+if (right < left || bottom < top || left === 0 || top === 0 ||
+    right === source.width - 1 || bottom === source.height - 1) {
+  throw new Error('Expected the idle companion sprite with transparent margins');
+}
+// Ignore faint, stray alpha when framing the existing art. Leave one source
+// pixel around the silhouette so downsampling preserves the soft edge.
+left--; right++; top--; bottom++;
+const width = right - left + 1, height = bottom - top + 1;
 const sizes = [16, 24, 32, 48, 64, 128, 256];
 const frames = sizes.map(size => {
   const canvas = createCanvas(size, size);
   const context = canvas.getContext('2d');
   context.imageSmoothingEnabled = true;
   context.imageSmoothingQuality = 'high';
-  // Resolution conversion only: preserve the selected image and its alpha.
-  context.drawImage(source, 0, 0, size, size);
+  // Keep the same framing at every DPI, including subpixel margins at 16px.
+  const scale = (size * .98) / Math.max(width, height);
+  const w = width * scale, h = height * scale;
+  context.drawImage(source, left, top, width, height, (size - w) / 2, (size - h) / 2, w, h);
   return canvas.toBuffer('image/png');
 });
 
@@ -56,5 +62,8 @@ for (const name of ['icon.ico', 'icon-dark.ico']) {
     await writeFile(destination, icon);
   }
   console.log(`${process.argv.includes('--check') ? 'Verified' : 'Generated'} ${fileURLToPath(destination)}`);
+}
+if (process.argv.includes('--preview')) {
+  await writeFile(new URL('../output/screenshots/aporiax-windows-idle-icon.png', import.meta.url), frames.at(-1));
 }
 console.log(`Windows icon resolutions: ${sizes.join(', ')}px; in-app assets untouched.`);

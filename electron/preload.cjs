@@ -242,6 +242,22 @@ contextBridge.exposeInMainWorld("desktop", {
       return () => ipcRenderer.removeListener("update:event", listener);
     },
   },
+  desktopPet: {
+    status: () => ipcRenderer.invoke("desktop-pet:get"),
+    setEnabled: enabled => ipcRenderer.invoke("desktop-pet:set", enabled),
+    setLanguage: language => ipcRenderer.invoke("desktop-pet:language", language),
+    contextResult: (requestId, context) => ipcRenderer.invoke("desktop-pet:context-result", requestId, context),
+    onContextRequest: listener => {
+      const handler = (_event, data) => listener(data);
+      ipcRenderer.on("desktop-pet:context-request", handler);
+      return () => ipcRenderer.removeListener("desktop-pet:context-request", handler);
+    },
+    subscribe: listener => {
+      const handle = (_event, data) => listener(data);
+      ipcRenderer.on("desktop-pet:preference", handle);
+      return () => ipcRenderer.removeListener("desktop-pet:preference", handle);
+    },
+  },
   notifications: {
     taskCompleted: (payload) =>
       ipcRenderer.invoke("desktop:task-completed", payload),
@@ -278,8 +294,8 @@ contextBridge.exposeInMainWorld("desktop", {
           request?.executionMode || taskExecutionModes.get(request?.taskId),
         ),
       }),
-    interrupt: (runId) =>
-      ipcRenderer.invoke("harness:interrupt", runId),
+    interrupt: (runId, selectedModel) =>
+      ipcRenderer.invoke("harness:interrupt", runId, selectedModel),
     pause: (runId) => ipcRenderer.invoke("harness:pause", runId),
     resume: (runId) => ipcRenderer.invoke("harness:resume", runId),
     steer: (request) => ipcRenderer.invoke("harness:steer", request),

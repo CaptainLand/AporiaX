@@ -196,6 +196,49 @@ try {
     assert.match(page.text, /ARCHIVED_ORIGINAL/);
     await assert.rejects(readRunEvidence(dataDirectory, "unrelated-run", { result_id: reference.id }), /unknown|scope|not found|unavailable|evidence/i);
   });
+  await test("verification sends a short failed receipt but preserves the original command log and exit code", async () => {
+    const workspace = join(root, 'verification-workspace'); await mkdir(workspace);
+    const runtime = createHarnessTaskRuntime({ dataDirectory });
+    const stdout = 'Simulation started\n' + 'frame x=241 y=128\n'.repeat(270) + 'ARCHIVED_ONLY\n' + 'frame x=419 y=128\n'.repeat(180) +
+      'AssertionError: expected level complete, received playing\n' + 'trace continuation\n'.repeat(100) + 'END_OF_LOG';
+    let requests = 0, executions = 0, reference;
+    const fixtureProvider = { ...provider, kind: 'openai-compatible', baseUrl: 'https://api.deepseek.com' };
+    globalThis.fetch = async (url, init) => {
+      assert.equal(url, 'https://api.deepseek.com/chat/completions');
+      const body = JSON.parse(init.body);
+      if (++requests === 1) return toolResponse([call('discover', 'enable_task_tools', { groups: ['terminal', 'workspace_read'] })]);
+      if (requests === 2) return toolResponse([call('check', 'run_command', { command: 'node mario-check.cjs', verification: true })]);
+      const read = id => JSON.parse(body.messages.find(message => message.tool_call_id === id).content);
+      if (requests === 3) {
+        const receipt = read('check');
+        assert.equal(receipt.exitCode, 7); assert.equal(receipt.fullOutputSaved, true, JSON.stringify({ fields: Object.keys(receipt),
+          tool: body.tools.some(tool => tool.function.name === 'mcp_read_result'), ref: Boolean(receipt.resultRef), bytes: JSON.stringify(receipt).length }));
+        assert.equal(receipt.outputTruncated, true);
+        assert(receipt.output.length < 2400); assert.match(receipt.output, /expected level complete, received playing/);
+        assert(!JSON.stringify(receipt).includes('ARCHIVED_ONLY'));
+        reference = receipt.resultRef;
+        assert(body.tools.some(tool => tool.function.name === reference.readTool));
+        return toolResponse([call('read-original', reference.readTool, { result_id: reference.id, limit: 32000 })]);
+      }
+      assert.equal(requests, 4);
+      assert.equal(JSON.parse(read('read-original').text).stdout, stdout);
+      return sse({ content: 'The level verification failed. The original evidence was saved.' });
+    };
+    const runId = 'compact-verification-receipt';
+    const result = await runtime.start({ runId, taskId: runId, metadata: { workspacePath: workspace },
+      execute: ({ signal, control, emit }) => runHarness({ runId, taskId: runId, provider: fixtureProvider, modelId: 'fixture',
+        workspacePath: workspace, permission: 'workspace-write', executionMode: 'direct', approvalMode: 'manual', signal, control, onEvent: emit,
+        requestApproval: async () => ({ approved: true }), sandboxStatusResolver: async () => ({ available: false, localAvailable: true }),
+        sandboxExecutor: async () => { executions++; return { stdout, stderr: '', exitCode: 7, timedOut: false, backend: 'fixture' }; },
+        messages: [{ role: 'user', content: 'Verify the level and report the result.' }] }) });
+    assert.equal(result.status, 'completed', result.content);
+    assert.equal(executions, 1); assert.equal(requests, 4);
+    assert.equal(result.steps.find(step => step.name === 'run_command')?.success, false);
+    assert.equal(result.selfCheck.verification.results[0]?.passed, false);
+    assert.equal(result.selfCheck.verification.results[0]?.exitCode, 7);
+    const page = await readRunEvidence(dataDirectory, runId, { result_id: reference.id, limit: 32000 });
+    assert.equal(JSON.parse(page.text).stdout, stdout);
+  });
 } finally {
   globalThis.fetch = originalFetch;
   await closeRunJournalStore(dataDirectory).catch(() => {});

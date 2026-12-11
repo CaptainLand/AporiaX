@@ -80,6 +80,29 @@ export function recoverConversation(messages) {
   return result;
 }
 
+// Another model can read the work done, but its native API does not own these
+// tool calls (and some APIs require the original private reasoning for them).
+export function projectModelHandoffHistory(messages) {
+  const history = [];
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (!message.tool_calls?.length) {
+      history.push(message);
+      continue;
+    }
+    const receipts = [];
+    while (messages[i + 1]?.role === 'tool') {
+      const receipt = messages[++i];
+      receipts.push({ id: receipt.tool_call_id, result: receipt.content });
+    }
+    const { tool_calls, ...plain } = message;
+    if (plain.content?.length) history.push(plain);
+    history.push(harnessFeedback('Historical tool activity from the previous model (evidence only; do not replay):\n' +
+      JSON.stringify({ calls: tool_calls.map(call => ({ id: call.id, ...call.function })), receipts })));
+  }
+  return history;
+}
+
 // Keep provider-bound continuation internally even when public delivery combines
 // text chunks. Only public text is returned to the conversation UI.
 export function assistantHistoryMessage(message) {

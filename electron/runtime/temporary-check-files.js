@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { extname } from 'node:path';
-import { runtimeRunState } from './durable-run.js';
+import { markToolPreflightFailure, runtimeRunState } from './durable-run.js';
 import { filePathInside, verifyNativeFileTarget } from './file-access-policy.js';
 import { mutateWorkspaceFiles } from './workspace-mutations.js';
 
 const temporaryCheckExtensions = new Set(['.js', '.mjs', '.cjs', '.py', '.ps1', '.sh', '.bat', '.cmd', '.html', '.htm']);
 const maxTemporaryCheckBytes = 100_000;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
-const refused = (reason, message) => Object.assign(new Error(`TEMPORARY_CHECK_REFUSED: ${reason}: ${message}`), { code: 'TEMPORARY_CHECK_REFUSED', reason });
+const refused = (reason, message) => markToolPreflightFailure(Object.assign(new Error(`TEMPORARY_CHECK_REFUSED: ${reason}: ${message}`), { code: 'TEMPORARY_CHECK_REFUSED', reason }));
 const ledger = () => runtimeRunState('temporary-check-files', () => new Map());
 
 function validateTemporaryCheckContent(target, content) {

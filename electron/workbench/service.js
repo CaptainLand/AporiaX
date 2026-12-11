@@ -17,6 +17,7 @@ import { getGitHubAuthStatus, githubLoginCommand } from "./git-setup.js";
 import { appendTerminalOutput, readTerminalOutput, waitForTerminalOutput, wakeTerminalReaders } from "./terminal-buffer.js";
 import { interactiveTerminalEnvironment } from "./terminal-environment.js";
 import { readMentionContext } from "./mention-context.js";
+import { samePreviewDocument } from '../runtime/preview-verification.js';
 
 const require = createRequire(import.meta.url);
 export function createWorkbenchService({ getWindow, confirmExternalRead = async (path) => {
@@ -181,7 +182,7 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
     );
   }
   async function openHtmlPreview(context, path, { present = false, automatic = false } = {}) {
-    const preview = await createHtmlPreview(context.workspacePath, path, { automatic });
+    const preview = await createHtmlPreview(context.workspacePath, path, { automatic, trackVersion: automatic && context.localPreviewVerification });
     let created;
     try {
       const existing = !automatic && [...resources.values()].find(item =>
@@ -191,6 +192,7 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
       else {
         resource.htmlPreviewPath = preview.path;
         resource.htmlPreviewUrl = preview.url;
+        resource.htmlPreviewFileVersion = preview.fileVersion;
         resource.wc.once("destroyed", () => { void preview.close(); });
       }
       if (automatic) {
@@ -226,6 +228,7 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
     const ownedBrowsers = new Map();
     const runBrowsers = new Set();
     const automaticPreviews = new Set();
+    const presentedPreviews = new Map();
     const borrowedBrowsers = new Set();
     const keepBrowser = (r, aborted = false) => borrowedBrowsers.has(r) || r.owner === "user" || r.owner === "handoff" ||
       Boolean(r.keepPreference ?? (r.keepAlive || (!aborted && r.delivered)));
@@ -242,11 +245,22 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
     const facade = (ownerId) => ({ ...Object.fromEntries(["open", "snapshot", "click", "fill", "press", "select", "upload", "screenshot", "console", "network", "close"].map((method) => [method, async (...args) => {
       await browserProfiles.ready;
       let r = lazy(ownerId);
+      const reopeningPresented = context.localPreviewVerification && ownerId === 'main' && method === 'open' &&
+        presentedPreviews.has(r) && samePreviewDocument(r.htmlPreviewUrl, args[0]?.url);
+      const version = reopeningPresented ? presentedPreviews.get(r) : null;
+      if (version !== null && await r.htmlPreviewFileVersion.isCurrent(version) && r.owner === 'agent' && !r.wc.isDestroyed() &&
+          !r.wc.isLoadingMainFrame() && samePreviewDocument(r.htmlPreviewUrl, r.wc.getURL())) {
+        const snapshot = await r.snapshot();
+        return { ...snapshot, lifecycle: { ...snapshot.lifecycle, survivesTask: keepBrowser(r) }, reusedPreview: true };
+      }
       if (method === 'open' && r.automaticPreviewUrl && !r.containsAutomaticPreviewUrl(args[0]?.url)) {
         r = browser(context, 'agent', ownerId !== 'main');
         ownedBrowsers.set(ownerId, r); runBrowsers.add(r);
       }
+      // On an explicit reload do not replace the previous generation until navigation succeeds.
+      const reloadingVersion = reopeningPresented ? r.htmlPreviewFileVersion.begin() : null;
       const result = await r[method](...args);
+      if (reloadingVersion !== null) presentedPreviews.set(r, reloadingVersion);
       return result?.lifecycle ? { ...result, lifecycle: { ...result.lifecycle, survivesTask: keepBrowser(r) } } : result;
     }])),
     bindAutomaticPreviewAction(toolName) {
@@ -255,7 +269,35 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
       if (!method || released || !automaticPreviews.has(r) || r.closed || r.owner !== 'agent' || !r.containsAutomaticPreviewUrl(r.wc.getURL())) return null;
       return input => r[method](input, { automatic: true });
     } });
-    const browserRuntime = { ...facade(context.ownerId || 'main'), forOwner: facade };
+    const bindPreviewTest = async () => {
+      const r = ownedBrowsers.get('main');
+      if (!r || !automaticPreviews.has(r)) throw Error('Present a run-owned local HTML preview before using batch verification; otherwise use the existing single-step browser tools.');
+      const version = presentedPreviews.get(r);
+      const expectedDocument = r.htmlPreviewUrl, revision = r.navigationRevision, controlRevision = r.controlRevision;
+      const assertActive = () => {
+        if (released || ownedBrowsers.get('main') !== r || r.navigationRevision !== revision || r.controlRevision !== controlRevision)
+          throw Error('BROWSER_PREVIEW_SCOPE_CHANGED: The original preview changed or was taken over.');
+        r.assertAutomaticPreview(expectedDocument);
+        if (r.wc.isLoadingMainFrame()) throw Error('BROWSER_PREVIEW_SCOPE_CHANGED: A page navigation has started.');
+      };
+      const assertCurrent = async () => {
+        assertActive();
+        if (!await r.htmlPreviewFileVersion.isCurrent(version)) throw Error('The workspace preview has changed. Reload the preview before verification.');
+        assertActive();
+      };
+      await assertCurrent();
+      const methodByTool = { browser_click: 'click', browser_select: 'select', browser_press: 'press' };
+      const runtime = Object.fromEntries(Object.values(methodByTool).map(method => [method, async input => {
+        await assertCurrent();
+        const result = await r[method](input, { automatic: true, expectedDocument });
+        assertActive();
+        return result;
+      }]));
+      return { assertActive: assertCurrent, runtime: { ...runtime, bindAutomaticPreviewAction(tool) { assertActive(); return runtime[methodByTool[tool]] || null; } },
+        async observe(input) { await assertCurrent(); const result = await r.observePreviewControl(input, expectedDocument); assertActive(); return result; } };
+    };
+    const browserRuntime = { ...facade(context.ownerId || 'main'), forOwner: facade,
+      ...(context.localPreviewVerification && (context.ownerId || 'main') === 'main' ? { bindPreviewTest } : {}) };
     let released = false;
     const manager = createPersistentProcessManager({ emit: (event) => {
       if (!released) context.emit(event);
@@ -316,6 +358,10 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
         file: presentFile,
         async html(path, { automaticPreview = false } = {}) {
           const result = await openHtmlPreview(context, path, { present: true, automatic: automaticPreview });
+          if (context.localPreviewVerification) {
+            const resource = resources.get(result.id);
+            if (resource?.htmlPreviewFileVersion) presentedPreviews.set(resource, resource.htmlPreviewFileVersion.revision);
+          }
           if (automaticPreview) {
             const r = resources.get(result.id);
             automaticPreviews.add(r); runBrowsers.add(r); ownedBrowsers.set(context.ownerId || 'main', r);

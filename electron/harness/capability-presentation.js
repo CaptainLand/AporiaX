@@ -33,6 +33,7 @@ const TOOL_PRESENTATION = {
   browser_console: ["trial", "检查浏览器控制台", "Inspect browser console", "正在检查浏览器控制台", "Inspecting browser console", "browser-check"],
   browser_network: ["trial", "检查网络请求", "Inspect browser network", "正在检查网络请求", "Inspecting browser network", "network"],
   browser_screenshot: ["trial", "保存页面快照", "Capture page screenshot", "正在保存页面快照", "Capturing page screenshot", "camera"],
+  browser_test_sequence: ["trial", "验证本地预览", "Verify local preview", "正在依次检查预览控件", "Testing preview controls in order", "browser"],
   browser_click: ["forge", "点击页面元素", "Click page element", "正在点击页面元素", "Clicking page element", "pointer"],
   browser_fill: ["forge", "填写页面内容", "Fill page input", "正在填写页面内容", "Filling page input", "keyboard"],
   browser_select: ['forge', '选择页面选项', 'Select page option', '正在选择页面选项', 'Selecting page option', 'pointer'],

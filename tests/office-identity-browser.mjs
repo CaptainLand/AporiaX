@@ -11,9 +11,9 @@ try {
   await page.goto(server.resolvedUrls.local[0] + 'tests/fixtures/office-identity.html');
   await page.locator('.ao-roster > button').nth(5).waitFor();
   await page.locator('.ao-scene.ready canvas').waitFor();
-  await page.waitForFunction(() => [...document.querySelectorAll('.ao-roster .ao-avatar img')].length === 6 && [...document.querySelectorAll('.ao-roster .ao-avatar img')].every(image => image.complete && image.naturalWidth > 0));
+  assert.equal(await page.locator('.ao-roster .ao-avatar[data-agent-portrait="solid"]').count(), 6);
   const avatars = await page.locator('.ao-roster .ao-avatar').evaluateAll(elements => elements.map(el => el.outerHTML));
-  assert.deepEqual(await page.locator('.ao-roster b').allTextContents(), ['阿珀', '探奇', '察微', '验准', '知序', '搭匠']);
+  assert.deepEqual(await page.locator('.ao-roster b').allTextContents(), ['AporiaX', '探奇', '察微', '验准', '知序', '搭匠']);
   await mkdir('.tmp/qa', { recursive: true });
   await page.screenshot({ path: '.tmp/qa/office-names-zh.png' });
   await page.evaluate(() => window.officeIdentity.language('en'));

@@ -67,9 +67,40 @@ function callKey(record) {
   return `${record.witnessRunId || ''}\0${agent}\0${call}`;
 }
 
+// Older ledgers saved every auth milestone as a completed checkpoint. Group
+// those for display without rewriting the ledger or hiding a failed recovery.
+export function collapseCloudAuthRecords(records) {
+  const grouped = [];
+  const open = new Map();
+  for (const record of records) {
+    const scope = `${record.witnessRunId || ''}\0${record.agentId || ''}`;
+    const type = record.eventType || '';
+    if (!type.startsWith('response.cloud.auth.')) {
+      if (record.kind === 'thinking' || record.kind === 'tool') open.delete(scope);
+      grouped.push(record);
+      continue;
+    }
+    const stage = type.slice('response.cloud.auth.'.length);
+    const intermediate = ['refreshing', 'reconciling', 'retrying'].includes(stage);
+    if (stage === 'refreshing') open.delete(scope);
+    const position = open.get(scope);
+    if (position !== undefined) {
+      const first = grouped[position];
+      const elapsed = Date.parse(record.completedAt) - Date.parse(first.startedAt);
+      grouped[position] = { ...record, id: first.id, startedAt: first.startedAt,
+        elapsedMs: Number.isFinite(elapsed) ? Math.max(0, elapsed) : record.elapsedMs };
+      if (!intermediate) open.delete(scope);
+    } else {
+      if (intermediate && record.status === 'completed') open.set(scope, grouped.length);
+      grouped.push(record);
+    }
+  }
+  return grouped;
+}
+
 export function routeActivityRecords(run) {
   if (!run) return [];
-  const witness = Array.isArray(run.witness?.records) ? run.witness.records : [];
+  const witness = Array.isArray(run.witness?.records) ? collapseCloudAuthRecords(run.witness.records) : [];
   // With Witness present, never mix in synthetic legacy delivery/change steps:
   // those are a compatibility summary, not events that actually happened.
   const entries = witness.length ? run.rawEntries || [] : run.rawEntries?.length ? run.rawEntries : run.entries || [];
@@ -137,7 +168,7 @@ export function describeRouteRecord(record, language = 'zh-CN') {
     'response.cloud.auth.refreshing': ['正在刷新 Cloud 登录凭证', 'Refreshing Cloud sign-in'],
     'response.cloud.auth.reconciling': ['正在核对原 Cloud 请求', 'Checking the original Cloud request'],
     'response.cloud.auth.retrying': ['按原请求记录继续', 'Continuing with the original request record'],
-    'response.cloud.auth.recovered': ['Cloud 鉴权已恢复', 'Cloud sign-in recovered'],
+    'response.cloud.auth.recovered': ['Cloud 登录已自动恢复', 'Cloud sign-in restored automatically'],
     'response.cloud.auth.pending': ['Cloud 请求仍待核对', 'Cloud request still needs reconciliation'],
     'response.cloud.auth.failed': ['无法刷新 Cloud 登录凭证', 'Could not refresh Cloud sign-in'],
     'subagent.resource.warning': ['成员资源清理提示', 'Member resource cleanup notice'],

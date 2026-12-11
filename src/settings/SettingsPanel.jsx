@@ -4,6 +4,7 @@ import { GlobalFilePermissionsPanel } from "./GlobalFilePermissionsPanel.jsx";
 import { taskApprovalMode } from "../state/approval-mode.js";
 import { APPROVE_ALL_MODE } from '../../shared/approval-modes.js';
 import { useTaskApprovalChoice } from './ApproveAllWarning.jsx';
+import { taskApprovalHelp } from './task-approval-copy.js';
 import { taskExecutionMode } from "../state/execution-mode.js";
 import {
   AlertTriangle,
@@ -41,7 +42,7 @@ export function SettingsPanel({
   const cloudProvider = provider?.source === "aporia-cloud" || provider?.kind === "aporia-cloud";
   const cloudNeedsLogin = cloudProvider && provider.accountStatus !== "authenticated";
   const executionMode = taskExecutionMode(task.executionMode);
-  const approvalMode = taskApprovalMode(task.approvalMode);
+  const approvalMode = taskApprovalMode(task);
   const { selectApproval, warning } = useTaskApprovalChoice(task, approvalMode, onUpdateTask);
   const approvalLabel = approvalMode === APPROVE_ALL_MODE
     ? tr('一律通过', 'Always allow')
@@ -212,7 +213,7 @@ export function SettingsPanel({
           />
           <span className="approval-mode-description">
             {approvalMode === APPROVE_ALL_MODE
-              ? tr('常规操作自动执行；需额外授权时跳过，并在 Witness 说明。', 'Ordinary actions run automatically; protected actions are skipped with a reason in Witness.')
+              ? taskApprovalHelp(approvalMode, tr)
               : approvalMode === "full-auto"
               ? tr("常规操作自动执行；需额外授权时询问。", "Ordinary actions run automatically; protected actions prompt for approval.")
               : approvalMode === "smart-auto"

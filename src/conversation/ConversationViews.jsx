@@ -3,7 +3,7 @@ import { ClarificationCard } from "./ClarificationCard.jsx";
 import { RouteActivityView } from "./RouteActivityView.jsx";
 import { StoppedRunNotice } from './StoppedRunNotice.jsx';
 import { FilePathLink } from './FilePathLink.jsx';
-import { activityActor, describeRouteRecord } from "./route-activity-model.js";
+import { activityActor, collapseCloudAuthRecords, describeRouteRecord } from "./route-activity-model.js";
 import React, { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { classifyLink, messageLinkUrl } from "../../electron/link-target.js";
@@ -1040,7 +1040,9 @@ function describeWitnessRecord(record, tr, language) {
       detail: description.detail,
     };
   }
-  if (record.kind === 'thinking') return describeRouteRecord(record, language);
+  if (record.kind === 'thinking' || record.eventType?.startsWith('response.cloud.auth.')) {
+    return describeRouteRecord(record, language);
+  }
   const descriptions = {
     "turn.started": [tr("Witness 开始记录", "Witness started recording"), tr("正在建立任务进度账本", "Creating the task progress ledger")],
     'turn.continued': [tr('从上次进度继续', 'Continuing from the previous progress'), ''],
@@ -1059,6 +1061,7 @@ function describeWitnessRecord(record, tr, language) {
     "self_check.completed": [tr("独立检查已记录", "Independent check recorded"), tr("正在整理最终结果", "Preparing the final result")],
     "instructions.loaded": [tr("已加载目录规则", "Scoped project rules loaded"), record.detail],
     "context.compacted": [tr("已整理长任务上下文", "Long-task context compacted"), tr("关键约束与证据已保留", "Key constraints and evidence were preserved")],
+    "context.model-switched": [tr("已切换模型并继续本轮", "Continued this turn with the selected model"), record.detail],
     "memory.updated": [tr("项目记忆已更新", "Project memory updated"), record.detail],
     "approval.required": [tr("等待用户确认", "Waiting for approval"), record.command],
     'approval.mode.enabled': [tr('本轮使用「一律通过」', 'Always allow enabled for this run'), ''],
@@ -1095,7 +1098,7 @@ function formatWitnessUsage(usage, partial, tr, language) {
 function WitnessPanel({ witness, liveProgress, usage, usagePartial, resultDelivered = false }) {
   const { tr, language } = useI18n();
   const [expanded, setExpanded] = useState(false);
-  const records = witness?.records || [];
+  const records = useMemo(() => collapseCloudAuthRecords(witness?.records || []), [witness?.records]);
   const completionRecord = liveProgress.completed ? records.findLast(record => record.eventType === "turn.completed" && record.status === "completed") : null;
   const recent = records.slice(-3);
   // A deferred follow-up can append records after completion; keep the usage
@@ -1420,12 +1423,6 @@ export function Conversation({
     return (
       <div className="conversation-empty">
         <h2>{tr("从这里，穿过不确定性。", "Trace a path through uncertainty.")}</h2>
-        <p>
-          {tr(
-            "描述你想抵达的结果。AporiaX 会规划路径、留下证据，并为关键修改保留回退锚点。",
-            "Describe the outcome you want. AporiaX will plan a route, preserve evidence, and anchor important changes for rollback.",
-          )}
-        </p>
       </div>
     );
   }
