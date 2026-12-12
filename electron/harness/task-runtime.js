@@ -50,6 +50,9 @@ function normalizeSteeringMessage(message = {}) {
     role: "user",
     content,
     attachments,
+    ...Object.fromEntries(["aporiaSkillContext", "aporiaWorkspaceContext", "workspaceMentionOriginalContent", "skillOriginalContent"]
+      .filter(key => typeof message[key] === "string").map(key => [key, message[key]])),
+    ...(Array.isArray(message.activatedSkills) ? { activatedSkills: message.activatedSkills.filter(skill => typeof skill?.name === "string") } : {}),
     createdAt: String(message?.createdAt || new Date().toISOString()),
   };
 }
@@ -69,22 +72,37 @@ export class HarnessTaskRuntime {
   #lastMaintenanceAt = 0;
   #completedSinceMaintenance = 0;
   #maintenanceTimer = null;
+  #graceMaintenanceTimer = null;
+  #runIdleMaintenance() {
+    if (this.hasActiveRuns()) return;
+    this.#lastMaintenanceAt = Date.now();
+    this.#completedSinceMaintenance = 0;
+    let directory = "";
+    try { directory = this.#directory(); } catch { return; }
+    void maintainRunJournalStore(directory, {
+      keepRunIds: [...this.#activeRuns.keys(), ...this.#startingRuns.keys()],
+      canMaintain: () => !this.hasActiveRuns(),
+      canRebuild: () => !this.hasActiveRuns(),
+    }).catch(error => console.warn("Idle journal maintenance failed", error?.code || error?.name));
+  }
   #scheduleMaintenance() {
     this.#completedSinceMaintenance += 1;
-    if (this.#maintenanceTimer || this.hasActiveRuns()) return;
+    if (this.hasActiveRuns()) return;
+    // Schedule a post-grace-window idle sweep (16 min) so completed run contexts
+    // and orphan chunks don't sit unpruned across idle sessions.
+    if (!this.#graceMaintenanceTimer) {
+      this.#graceMaintenanceTimer = setTimeout(() => {
+        this.#graceMaintenanceTimer = null;
+        this.#runIdleMaintenance();
+      }, 16 * 60 * 1000);
+      this.#graceMaintenanceTimer.unref?.();
+    }
+    if (this.#maintenanceTimer) return;
     const now = Date.now();
     if (this.#completedSinceMaintenance < 5 && now - this.#lastMaintenanceAt < 10 * 60 * 1000) return;
     this.#maintenanceTimer = setTimeout(() => {
       this.#maintenanceTimer = null;
-      if (this.hasActiveRuns()) return;
-      this.#lastMaintenanceAt = Date.now();
-      this.#completedSinceMaintenance = 0;
-      let directory = "";
-      try { directory = this.#directory(); } catch { return; }
-      void maintainRunJournalStore(directory, {
-        keepRunIds: [...this.#activeRuns.keys(), ...this.#startingRuns.keys()],
-        canRebuild: () => !this.hasActiveRuns(),
-      }).catch(() => {});
+      this.#runIdleMaintenance();
     }, 1500);
     this.#maintenanceTimer.unref?.();
   }
@@ -192,6 +210,8 @@ export class HarnessTaskRuntime {
       "tool.progress",
       "subagent.tool.progress",
       "subagent.progress",
+      "subagent.response.progress",
+      "process.output",
       "tool.requested",
       "tool.started",
       "file.changed",
@@ -274,6 +294,7 @@ export class HarnessTaskRuntime {
       phase: this.#startingRuns.has(record.runId) ? "preparing" : "running",
       paused: record.control.paused,
       activeRequests: record.control.activeRequests || 0,
+      activeTools: record.control.activeTools || 0,
       pauseReasons: record.control.snapshot().pauseReasons,
       clarifications: record.clarification?.snapshot() || [],
       startedAt: record.startedAt,
@@ -319,8 +340,9 @@ export class HarnessTaskRuntime {
     return Promise.all(records.map(async record => {
       const key = clarificationScope({ taskId: record.taskId, sourceUserId: record.sourceUserId, runId: record.runId });
       const ledger = await readClarificationLedger(this.#directory(), key);
-      return { ...record, clarifications: (ledger?.questions || []).map((question, index) => ({
-        ...question, runId: record.runId, taskId: record.taskId, ordinal: index + 1, limit: 2,
+      const resultContent = record.resultContent;
+      return { ...record, ...(resultContent ? { resultContent } : {}), clarifications: (ledger?.questions || []).map((question, index) => ({
+        ...question, runId: record.runId, taskId: record.taskId, ordinal: index + 1, limit: null,
       })) };
     }));
   }
@@ -405,6 +427,7 @@ export class HarnessTaskRuntime {
     }
     this.#activeRuns.set(safeRunId, record);
     this.#startingRuns.delete(safeRunId);
+    this.#publish(record, { type: "run.journaled", timestamp: record.startedAt });
     this.#flushJournal(record);
     let lastPauseKey = "";
     const onControlChange = (state) => {
@@ -586,6 +609,7 @@ export class HarnessTaskRuntime {
           clarification: record.clarification,
           });
         });
+        record.finishing = true;
         deliveredResult = result;
         await control.flush();
         await record.clarification.flush();
@@ -655,7 +679,7 @@ export class HarnessTaskRuntime {
     if (!record || !clientCanControl(record, clientId)) return false;
     if (pausedModelSwitch) {
       const state = this.getActiveRun(runId);
-      if (state.phase !== 'running' || !state.paused || state.activeRequests > 0 || state.pendingApprovals ||
+      if (record.finishing || state.phase !== 'running' || !state.paused || state.activeRequests > 0 || state.activeTools > 0 || state.pendingApprovals ||
           state.pauseReasons.includes('clarification') || record.controller.signal.aborted ||
           !taskModelChanged(record, pausedModelSwitch)) return false;
     }
@@ -690,7 +714,7 @@ export class HarnessTaskRuntime {
 
   steer(runId, message, { clientId = "" } = {}) {
     const record = this.#activeRuns.get(String(runId || "")) || this.#startingRuns.get(String(runId || ""));
-    if (!record || !clientCanControl(record, clientId)) return false;
+    if (!record || record.finishing || record.controller.signal.aborted || !clientCanControl(record, clientId)) return false;
     const steeringMessage = normalizeSteeringMessage(message);
     if (!steeringMessage) return false;
     const queued = record.control.enqueueSteering(steeringMessage);

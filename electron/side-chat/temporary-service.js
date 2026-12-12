@@ -183,6 +183,6 @@ export function createTemporarySideChatService({ dataDirectory, resolveProvider,
       }
       throw new Error('未知的临时聊天操作。');
     },
-    dispose() { disposed = true; for (const session of sessions.values()) { session.active?.controller.abort(); session.active?.control.abort(); session.messages = []; session.fork = []; session.savedMain = null; } sessions.clear(); },
+    dispose() { disposed = true; for (const session of sessions.values()) { session.active?.controller.abort(); session.active?.control.abort(); void session.workspace?.close?.().catch(() => {}); session.workspace = null; session.messages = []; session.fork = []; session.savedMain = null; } sessions.clear(); },
   };
 }

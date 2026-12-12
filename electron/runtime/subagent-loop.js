@@ -19,8 +19,10 @@ import {
 } from '../agent-core.js';
 import {
   compactConversationForRequest as compactManagedConversation,
+  resolveContextWindowTokens,
   createTokenAccounting,
   estimateConversationTokens as estimateManagedConversationTokens,
+  estimateToolDefinitionsTokens,
   loadProjectInstructionContext,
   mergeTokenUsage,
   recordProviderUsage,
@@ -181,7 +183,7 @@ export async function runSubagentTask(options = {}) {
   const definitionTools = Array.isArray(runtimeDefinition?.tools)
     ? new Set(runtimeDefinition.tools)
     : null;
-  const enabledTools = toolRegistry
+  const authorizedTools = toolRegistry
     .definitions(permissionPolicy)
     .filter(
       (definition) =>
@@ -189,6 +191,17 @@ export async function runSubagentTask(options = {}) {
         isLocalControlToolAvailable(definition.function.name) &&
         (!definitionTools || definitionTools.has(definition.function.name)),
     );
+  const initialTools = new Set([...roleConfig.initialTools,
+    ...(input.writeScopes?.length ? DELEGATED_WRITE_TOOLS : []),
+    ...(input.commandScope === "workspace" ? DELEGATED_COMMAND_TOOLS : []),
+    "search_skills", "read_skill_resource", "project_knowledge"]);
+  const explicit = definitionTools && runtimeDefinition.explicitTools !== false;
+  const enabledTools = authorizedTools.filter(t => explicit || initialTools.has(t.function.name));
+  const deferred = authorizedTools.filter(t => !enabledTools.includes(t));
+  if (deferred.length) enabledTools.push({ type: "function", function: {
+    name: "load_worker_tools", description: "Load additional authorized tools by name for subsequent requests.",
+    parameters: { type: "object", properties: { names: { type: "array", items: { type: "string", enum: deferred.map(t => t.function.name) } } }, required: ["names"], additionalProperties: false },
+  } });
   enabledTools.push(FINISH_SUBAGENT_TOOL);
   enabledTools.push(DELEGATION_CONTEXT_TOOL);
   enabledTools.push(...(options.extensionDefinitions || []));
@@ -196,12 +209,7 @@ export async function runSubagentTask(options = {}) {
   const session = options.session || {};
   const contextCheckpoints = session.contextCheckpoints || [];
   const tokenAccounting = createTokenAccounting();
-  tokenAccounting.providerOverheadTokens = estimateManagedConversationTokens([
-    {
-      role: "system",
-      content: JSON.stringify(enabledTools),
-    },
-  ]);
+  tokenAccounting.providerOverheadTokens = estimateToolDefinitionsTokens(enabledTools);
   let usageTotal = null;
   const evidence = session.evidence || [];
   const toolSteps = session.steps || [];
@@ -263,10 +271,7 @@ export async function runSubagentTask(options = {}) {
       kind: "worker", workspaceRoot: options.ownerWorkspaceRoot || workspaceRoot, input, session, status, result,
     });
   };
-  const contextWindowTokens = Math.max(
-    32_000,
-    Number(modelConfig.contextWindow || DEFAULT_CONTEXT_WINDOW_TOKENS),
-  );
+  const contextWindowTokens = resolveContextWindowTokens(modelConfig.contextWindow, DEFAULT_CONTEXT_WINDOW_TOKENS);
   session.activationSequence = (session.activationSequence || 0) + 1;
   const activationId = `${agentId}:${session.activationSequence}`;
   const refreshInheritedContext = async () => {
@@ -299,6 +304,7 @@ export async function runSubagentTask(options = {}) {
   const workerBrowser = resources?.browserRuntime || createBrowserRuntime();
   const workerProcesses = resources?.processManager || createPersistentProcessManager({ emit });
   const workerLsp = createLspManager({ workspaceRoot, emit, signal });
+  const pendingScopedInstructions = [];
   let terminalResult = null;
   try {
     for (let round = 1; ; round += 1) {
@@ -311,14 +317,18 @@ export async function runSubagentTask(options = {}) {
         for (let i = enabledTools.length - 1; i >= 0; i--) if (oldNames.has(enabledTools[i].function.name)) enabledTools.splice(i, 1);
         options.extensionDefinitions = next;
         enabledTools.push(...next);
+        tokenAccounting.providerOverheadTokens = estimateToolDefinitionsTokens(enabledTools);
       }
       if (session.pendingGuidance?.length) {
         toolProgress.reset(); strategy.reset();
         conversation.push(...session.pendingGuidance.splice(0).map((content) => ({ role: 'user', content, aporiaSource: 'delegation', aporiaPinned: true })));
       }
       // Repetition and strategy failures are local tool receipts, not a stop gate.
+      if (pendingScopedInstructions.length) {
+        conversation.push(...pendingScopedInstructions.splice(0));
+      }
       brief.syncSources(conversation);
-      brief.inject(conversation, { strategy: strategy.briefing() });
+      brief.inject(conversation, { strategy: strategy.briefing(), appendOnly: true });
       await saveRuntimeCheckpoint({ scopeId: agentId, role: input.role, task: input.task, workspaceRoot, status: "running", round, evidence: compactSubagentEvidence(evidence) });
       const relevant = upsertRelevantContextMessage(conversation, {
         checkpoints: contextCheckpoints,
@@ -332,6 +342,7 @@ export async function runSubagentTask(options = {}) {
         },
         contextCheckpoints,
         contextWindowTokens,
+        maxOutputTokens: modelConfig?.maxOutputTokens ?? null,
         accounting: tokenAccounting,
         relevantMemory: relevant,
       });
@@ -469,6 +480,13 @@ export async function runSubagentTask(options = {}) {
           await refreshInheritedContext();
           if (session.pendingGuidance?.length) throw new Error('SUBAGENT_GUIDANCE_CHANGED: additional instructions arrived; skip stale actions and replan.');
           if (session.delegationContext?.revision !== issuedContextRevision) throw new Error('SUBAGENT_GUIDANCE_CHANGED: action skipped; replan using updated user requirements.');
+          const parsedInput = parseToolArguments(toolCall);
+          if (toolName === "load_worker_tools" && deferred.length) {
+            const loaded = deferred.filter(t => Array.isArray(parsedInput.names) && parsedInput.names.includes(t.function.name));
+            for (const tool of loaded) if (!enabledTools.includes(tool)) enabledTools.push(tool);
+            tokenAccounting.providerOverheadTokens = estimateToolDefinitionsTokens(enabledTools);
+            modelResult = { loaded: loaded.map(t => t.function.name) };
+          } else {
           const extension = options.extensionDefinitions?.some(def => def.function.name === toolName);
           if (!roleConfig.tools.has(toolName) && !extension && toolName !== 'read_delegation_context') {
             throw new Error(`Tool is not available to ${input.role}: ${toolName}`);
@@ -476,7 +494,6 @@ export async function runSubagentTask(options = {}) {
           if (definitionTools && !definitionTools.has(toolName) && !extension && toolName !== 'read_delegation_context') {
             throw new Error(`Tool is not enabled by Agent Registry for ${input.role}: ${toolName}`);
           }
-          const parsedInput = parseToolArguments(toolCall);
           toolProgress.before(toolName, parsedInput, session.workspaceEvidenceVersion || '');
           const roleExtension = extension || ['search_skills', 'read_skill_resource', 'project_knowledge'].includes(toolName);
           if (toolName === 'read_delegation_context') {
@@ -499,7 +516,7 @@ export async function runSubagentTask(options = {}) {
             subagentToolPaths(toolName, parsedInput),
           );
           if (scoped.content) {
-            conversation.splice(1, 0, {
+            pendingScopedInstructions.push({
               role: "system",
               content: `Scoped project instructions for this subagent:\n${scoped.content}`,
             });
@@ -544,6 +561,7 @@ export async function runSubagentTask(options = {}) {
           });
           appliedChanges = executed.changes || (executed.change ? [executed.change] : []);
           modelResult = compactSubagentModelResult(executed.modelResult);
+          }
           }
         } catch (error) {
           if (error?.name === "AbortError") throw error;

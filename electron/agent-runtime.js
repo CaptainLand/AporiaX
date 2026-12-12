@@ -544,6 +544,7 @@ async function runOrchestratedHarness(options) {
     sharedBus?.emit({ ...payload, orchestration: true });
   };
   const witness = createAuditedWitness(forwardManual);
+  try {
   const emit = (event, { budgetEvent = true } = {}) => {
     const payload = {
       timestamp: event?.timestamp || new Date().toISOString(),
@@ -1137,7 +1138,6 @@ async function runOrchestratedHarness(options) {
         });
     totalUsage = mergeTokenUsage(totalUsage, finalResult?.usage);
   } catch (error) {
-    witness.dispose();
     throw error;
   }
 
@@ -1243,8 +1243,10 @@ async function runOrchestratedHarness(options) {
     { budgetEvent: false },
   );
   finalResult.witness = witness.snapshot();
-  witness.dispose();
   return finalResult;
+  } finally {
+    witness.dispose();
+  }
 }
 
 export async function runHarness(options = {}) {

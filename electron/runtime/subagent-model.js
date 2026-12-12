@@ -85,7 +85,8 @@ const ROLE_RESPONSIBILITIES = Object.freeze({
   }),
 });
 
-export const SUBAGENT_ROLE_CONFIG = Object.freeze(Object.fromEntries(Object.entries(ROLE_RESPONSIBILITIES).map(([role, config]) => [role, Object.freeze({ ...config, tools: new Set(DELEGATED_NATIVE_TOOLS) })])));
+// The role's starting menu is not a permission ceiling.
+export const SUBAGENT_ROLE_CONFIG = Object.freeze(Object.fromEntries(Object.entries(ROLE_RESPONSIBILITIES).map(([role, config]) => [role, Object.freeze({ ...config, initialTools: config.tools, tools: new Set(DELEGATED_NATIVE_TOOLS) })])));
 
 export function normalizeWorkspaceScope(values) {
   const input = Array.isArray(values) && values.length ? values : ["."];

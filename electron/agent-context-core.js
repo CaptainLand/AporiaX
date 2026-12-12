@@ -21,13 +21,27 @@ import {
 } from "node:path";
 
 const DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000;
+export const MIN_VALID_CONTEXT_WINDOW_TOKENS = 2048;
+export const MAX_VALID_CONTEXT_WINDOW_TOKENS = 2_000_000;
+export function resolveContextWindowTokens(value, fallback = DEFAULT_CONTEXT_WINDOW_TOKENS) {
+  const numeric = Number(value);
+  if (Number.isFinite(numeric) && numeric >= MIN_VALID_CONTEXT_WINDOW_TOKENS) {
+    return Math.min(MAX_VALID_CONTEXT_WINDOW_TOKENS, Math.floor(numeric));
+  }
+  return fallback;
+}
 const MIN_CONTEXT_RESERVE_TOKENS = 8192;
 // Keep an 8K response allowance on small models without consuming 12K of a
 // 32K window before the first request. Larger windows retain the 14% margin.
-export function contextReserveTokens(contextWindowTokens) {
-  return Math.min(Math.floor(contextWindowTokens * 0.4), Math.max(
+export function contextReserveTokens(contextWindowTokens, maxOutputTokens = null) {
+  const base = Math.min(Math.floor(contextWindowTokens * 0.4), Math.max(
     MIN_CONTEXT_RESERVE_TOKENS, Math.floor(contextWindowTokens * 0.14),
   ));
+  const cap = Number(maxOutputTokens);
+  if (Number.isFinite(cap) && cap > 0) {
+    return Math.min(base, Math.max(1024, Math.floor(cap)));
+  }
+  return base;
 }
 const MAX_MEMORY_FACTS = 240;
 const MAX_MEMORY_FACT_CHARS = 1_200;
@@ -78,12 +92,19 @@ function countHeuristicTokens(text) {
     .length;
   const latinRuns = value.match(/[A-Za-z0-9_$]+/g) || [];
   const latin = latinRuns.reduce(
-    (total, part) => total + Math.max(1, Math.ceil(part.length / 3.6)),
+    (total, part) => total + Math.max(1, part.length / 3.6),
     0,
   );
   const punctuation = (value.match(/[^\sA-Za-z0-9_$\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g) || [])
     .length;
-  return Math.ceil(cjk + latin + punctuation * 0.45);
+  return Math.ceil(cjk * 0.95 + latin + punctuation * 0.44);
+}
+
+export function estimateToolDefinitionsTokens(toolDefinitions) {
+  if (!Array.isArray(toolDefinitions) || !toolDefinitions.length) return 0;
+  // Raw JSON schema serialization avoids double-escaping quotes inside a fake
+  // system message, and BPE merges JSON syntax punctuation tightly (~0.75x).
+  return Math.max(1, Math.ceil(countHeuristicTokens(JSON.stringify(toolDefinitions)) * 0.75));
 }
 
 export function createTokenAccounting() {
@@ -96,40 +117,47 @@ export function createTokenAccounting() {
     lastConversationCharacters: 0,
     lastHeuristicTokens: 0,
     lastProviderOverheadTokens: 0,
+    lastOpaqueTokens: 0,
     lastMaterialHash: "",
     requests: 0,
   };
 }
 
 export function estimateConversationTokens(conversation, accounting = null) {
-  const { serialized, imageTokens, imageCount } = conversationTokenMaterial(conversation);
+  const { serialized, imageTokens, opaqueTokens = 0, imageCount } = conversationTokenMaterial(conversation);
   const heuristic = countHeuristicTokens(serialized);
   const overhead = normalizeUsageNumber(accounting?.providerOverheadTokens);
-  // Images never calibrate the text estimator; usage cannot separate their cost.
+  // Vision images never calibrate the text estimator; usage cannot separate their cost.
   if (imageCount || !accounting?.lastMaterialHash) return Math.max(1, heuristic + overhead) + imageTokens;
   const hash = createHash("sha256").update(serialized).digest("hex");
-  if (hash === accounting.lastMaterialHash && overhead === accounting.lastProviderOverheadTokens) {
+  const lastOpaque = normalizeUsageNumber(accounting.lastOpaqueTokens);
+  if (
+    hash === accounting.lastMaterialHash &&
+    overhead === accounting.lastProviderOverheadTokens &&
+    opaqueTokens === lastOpaque
+  ) {
     return accounting.lastPromptTokens;
   }
   // Anchor to ONE measured request, then estimate only the changed material.
   // The baseline already includes schema/protocol overhead. Do not add it twice.
   return Math.max(1, Math.ceil(accounting.lastPromptTokens +
     (heuristic - accounting.lastHeuristicTokens) * accounting.calibratedHeuristicScale +
-    overhead - accounting.lastProviderOverheadTokens));
+    (overhead - accounting.lastProviderOverheadTokens) +
+    (opaqueTokens - lastOpaque)));
 }
 
 export function recordProviderUsage(accounting, usage, conversation) {
   const promptTokens = normalizeTokenUsage(usage)?.prompt_tokens;
   if (!accounting || !Number.isFinite(promptTokens) || promptTokens <= 0) return accounting;
   accounting.requests += 1;
-  const { serialized, imageCount } = conversationTokenMaterial(conversation);
+  const { serialized, opaqueTokens = 0, imageCount } = conversationTokenMaterial(conversation);
   if (imageCount) {
     accounting.source = "multimodal-heuristic";
     return accounting;
   }
   const heuristic = countHeuristicTokens(serialized);
   const overhead = normalizeUsageNumber(accounting.providerOverheadTokens);
-  const scale = (promptTokens - overhead) / Math.max(1, heuristic);
+  const scale = (promptTokens - overhead - opaqueTokens) / Math.max(1, heuristic);
   // Implausible/synthetic usage still anchors the identical request, but must
   // not teach an arbitrary per-character rate to every subsequent request.
   if (scale >= 0.1 && scale <= 4) accounting.calibratedHeuristicScale = scale;
@@ -138,6 +166,7 @@ export function recordProviderUsage(accounting, usage, conversation) {
   accounting.lastConversationCharacters = serialized.length;
   accounting.lastHeuristicTokens = heuristic;
   accounting.lastProviderOverheadTokens = overhead;
+  accounting.lastOpaqueTokens = opaqueTokens;
   accounting.lastMaterialHash = createHash("sha256").update(serialized).digest("hex");
   accounting.source = "provider-usage-calibrated";
   return accounting;
@@ -303,6 +332,7 @@ export function compactConversationForRequest({
   onEvent,
   contextCheckpoints,
   contextWindowTokens = DEFAULT_CONTEXT_WINDOW_TOKENS,
+  maxOutputTokens = null,
   accounting = null,
   plan = null,
   relevantMemory = [],
@@ -320,7 +350,7 @@ export function compactConversationForRequest({
   if (targetInputBytes !== null && (!Number.isSafeInteger(targetInputBytes) || targetInputBytes <= 0 || targetInputBytes > inputBudgetBytes)) {
     throw new TypeError("targetInputBytes must be a positive integer within inputBudgetBytes.");
   }
-  const reserveTokens = contextReserveTokens(contextWindowTokens);
+  const reserveTokens = contextReserveTokens(contextWindowTokens, maxOutputTokens);
   const compactAtTokens = Math.max(1, Math.min(contextWindowTokens - reserveTokens, inputBudgetTokens ?? Infinity));
   const estimatedTokensBefore = estimateConversationTokens(
     conversation,
@@ -343,18 +373,31 @@ export function compactConversationForRequest({
   let prunedToolOutputs = 0;
   const briefCompacted = coalesceTaskBriefForCompaction(conversation);
   const coalescedTaskBriefs = conversation.length - briefCompacted.length;
+  // Only evict derived visuals under real budget pressure, never original attachments.
+  const latestVisual = briefCompacted.findLastIndex(m => (m.aporiaBrowserEvidence || m.aporiaHistoryVisual) && Array.isArray(m.content));
   const workingConversation = briefCompacted.map((message, index) => {
-    if (index >= briefCompacted.length - 8 || message.role !== "tool" ||
+    if (index < latestVisual && (message.aporiaBrowserEvidence || message.aporiaHistoryVisual) &&
+        Array.isArray(message.content) && message.content.some(p => p.type === 'image_url')) {
+      prunedToolOutputs++;
+      return { ...message, content: message.content.filter(p => p.type === 'text').map(p => p.text).join('\n') +
+        '\n[Earlier image removed under context pressure; retrieve it again before visual assessment.]' };
+    }
+    if (message.role !== "tool" ||
         typeof message.content !== "string" || message.content.length <= 8_000) return message;
     const value = safeJsonParse(message.content);
-    if (!value?.resultRef?.id || value.resultRef.readTool !== "mcp_read_result") return message;
+    if (!value?.resultRef?.id || value.resultRef.readTool !== "mcp_read_result") {
+      if (message.content.length <= 16_000) return message;
+      prunedToolOutputs++;
+      return { ...message, content: JSON.stringify({ ...conciseToolEvidence(message), contextCompacted: true,
+        preview: message.content.slice(0, 1500), tail: message.content.slice(-800), note: "Oversized result shortened; re-read targeted ranges, never repeat side effects." }) };
+    }
     const summary = JSON.stringify({ ...conciseToolEvidence(message), contextCompacted: true,
       note: "Full original tool result retained. Use resultRef.readTool with result_id=resultRef.id and nextOffset; do not repeat a side-effecting tool just to recover output." });
     if (summary.length >= message.content.length) return message;
     prunedToolOutputs++;
     return { ...message, content: summary };
   });
-  if ((prunedToolOutputs || coalescedTaskBriefs) && fitsTarget(workingConversation)) {
+  if ((prunedToolOutputs || coalescedTaskBriefs) && fits(workingConversation)) {
     const checkpoint = { ...buildStructuredContextCheckpoint([], { plan }), prunedToolOutputs,
       ...(coalescedTaskBriefs ? { coalescedTaskBriefs } : {}) };
     conversation.splice(0, conversation.length, ...workingConversation);
@@ -418,12 +461,24 @@ export function compactConversationForRequest({
   const updateOmitted = () => { omitted = groups.flatMap((group, index) => retained.has(index) ? [] : group); };
   updateOmitted();
   rebuild();
-  while (!fitsTarget(candidate)) {
-    const removable = [...retained].find((index) => !protectedGroup(index) && index !== groups.length - 1);
-    if (removable !== undefined) {
-      retained.delete(removable);
+  if (!fitsTarget(candidate)) {
+    const removable = [...retained].filter(index => !protectedGroup(index) && index !== groups.length - 1);
+    const omitPrefix = count => {
+      removable.forEach((index, i) => i < count ? retained.delete(index) : retained.add(index));
       updateOmitted();
-    } else if (fits(candidate)) {
+      rebuild();
+    };
+    let low = 1, high = removable.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      omitPrefix(mid);
+      if (fitsTarget(candidate)) high = mid;
+      else low = mid + 1;
+    }
+    if (high) omitPrefix(high);
+  }
+  while (!fitsTarget(candidate)) {
+    if (fits(candidate)) {
       break;
     } else if (summaryLimit > 0) {
       summaryLimit = Math.floor(summaryLimit / 2);
@@ -591,21 +646,43 @@ export function upsertRelevantContextMessage(
       }
     } catch { /* Preserve malformed legacy evidence; recovery reports its integrity separately. */ }
   }
+  // Collect active durable checkpoint text already present in conversation so
+  // retrieval does not duplicate it or churn the prefix on every tool turn.
+  const activeCheckpointBlob = conversation
+    .filter((message) => message?.role === "system" && typeof message.content === "string" && message.content.startsWith(checkpointPrefix))
+    .map((message) => message.content)
+    .join("\n");
   const state = relevantContextState.get(conversation);
-  const history = conversation.filter((message) => message?.role !== "system" && !isRelevantContextMessage(message));
+  // Anchor query to human requests + active plan steps rather than volatile tool
+  // outputs so retrieved durable context stays prefix-stable across tool rounds.
+  const humanMessages = conversation.filter((message) => isHumanMessage(message));
+  const queryHistory = humanMessages.length
+    ? humanMessages.slice(-4)
+    : conversation.filter((message) => message?.role !== "system" && message?.role !== "tool" && !isRelevantContextMessage(message)).slice(-4);
   const query = [
-    ...history.slice(-8).map((message) => messageText(message).slice(-2400)),
+    ...queryHistory.map((message) => messageText(message).slice(-2400)),
     ...(plan?.steps || []).filter((step) => step.status === "in_progress").map((step) => `${step.title} ${step.detail || ""}`),
   ]
     .filter(Boolean)
     .join("\n")
     .slice(-24_000);
-  const key = createHash("sha256").update(JSON.stringify({ query, checkpoints, memoryFacts })).digest("hex");
-  const relevant = !refresh && state?.key === key ? state.items : retrieveRelevantContext({
+  const key = createHash("sha256").update(JSON.stringify({ query, checkpoints, memoryFacts, hasCheckpoint: Boolean(activeCheckpointBlob) })).digest("hex");
+  const rawRelevant = !refresh && state?.key === key ? state.items : retrieveRelevantContext({
     query,
     checkpoints,
     memoryFacts,
   }).map(({ kind, value }) => ({ kind, value }));
+  const relevant = activeCheckpointBlob
+    ? rawRelevant.filter((item) => {
+        if (item.kind === "memory") return true;
+        const needle = item.value && typeof item.value === "object" && typeof item.value.content === "string"
+          ? item.value.content
+          : typeof item.value === "string"
+            ? item.value
+            : JSON.stringify(item.value || "");
+        return !needle || !activeCheckpointBlob.includes(needle);
+      })
+    : rawRelevant;
   // Dynamic retrieval belongs near the tail, never before the stable system
   // prefix. Remove obsolete context, including the old prefix-style injection.
   const existing = conversation.find(isRelevantContextMessage);

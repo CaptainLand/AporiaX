@@ -91,6 +91,11 @@ export function createWitnessMonitor({
   let plan = null;
   let pauseReasons = [];
   let pauseStartedAt = null;
+  const recoveryState = {
+    networkWait: { active: false, offline: false, attempts: 0, nextRetryAt: null },
+    requestRecovery: { active: false, attempts: 0, lastCategory: null, state: null },
+    taskAutoRetry: { active: false, attempt: 0, limit: null },
+  };
 
   const trimRecords = () => {
     while (records.length > MAX_RECORDS) {
@@ -166,6 +171,12 @@ export function createWitnessMonitor({
     return record;
   };
 
+  const closeNetworkWait = timestamp => {
+    recoveryState.networkWait.active = false;
+    recoveryState.networkWait.nextRetryAt = null;
+    for (const record of records) if (record.eventType === "response.network.waiting" && record.status === "waiting")
+      finishRecord(record.key, { timestamp });
+  };
   const closeThinkingRecords = (timestamp) => {
     for (const record of records) {
       if (record.kind !== "thinking" || record.status !== "running") continue;
@@ -251,6 +262,11 @@ export function createWitnessMonitor({
       agents: [...agents.values()].map((agent) => ({ ...agent })),
       agentActivity: agentActivity.snapshot(),
       alerts: alerts.map((alert) => ({ ...alert })),
+      recovery: {
+        networkWait: { ...(control?.snapshot?.().networkWait || recoveryState.networkWait) },
+        requestRecovery: { ...recoveryState.requestRecovery },
+        taskAutoRetry: { ...recoveryState.taskAutoRetry },
+      },
       plan,
       counters: {
         completedActions,
@@ -266,11 +282,12 @@ export function createWitnessMonitor({
     };
   };
 
-  const publish = (reason) => {
+  const publish = (reason, elapsedOnly = false) => {
     if (disposed) return;
     revision += 1;
     emit?.({
       type: "witness.updated",
+      ...(elapsedOnly ? { elapsedOnly: true } : {}),
       reason,
       witness: snapshot(),
     });
@@ -293,6 +310,14 @@ export function createWitnessMonitor({
       case 'response.recovery.status':
       case 'subagent.response.recovery.status': {
         if (event.agentId && agents.get(event.agentId)?.status !== 'running') return;
+        if (!event.agentId) {
+          recoveryState.requestRecovery = {
+            active: event.state !== 'receiving',
+            attempts: Math.max(recoveryState.requestRecovery.attempts, Number(event.attempt) || 0),
+            lastCategory: 'model-response',
+            state: event.state || null,
+          };
+        }
         const key = `model-recovery:${event.agentId || 'main'}:${event.responseId || ''}`;
         const existing = recordIndex.get(key);
         if (event.state === 'receiving') {
@@ -361,6 +386,7 @@ export function createWitnessMonitor({
       }
       case "response.attempt.completed":
       case "subagent.response.attempt.completed": {
+        if (!event.agentId) recoveryState.requestRecovery.active = false;
         const auth = recordIndex.get(`cloud-auth:${event.agentId || 'main'}`);
         if (auth?.status === 'waiting') {
           auth.kind = 'warning';
@@ -403,7 +429,53 @@ export function createWitnessMonitor({
       case 'agent_budget.planned':
       case 'agent_budget.escalated':
         break;
+      case "response.suspended": {
+        if (event.kind === "network-wait") {
+          recoveryState.networkWait = {
+            active: true,
+            offline: Boolean(event.offline),
+            attempts: Number(event.attempts) || recoveryState.networkWait.attempts + 1,
+            nextRetryAt: event.nextRetryAt || null,
+          };
+          addRecord({
+            key: `network-wait:${recoveryState.networkWait.attempts}`,
+            timestamp,
+            kind: "status",
+            eventType: "response.network.waiting",
+            status: "waiting",
+            detail: recoveryState.networkWait.offline
+              ? `等待网络连接恢复（第 ${recoveryState.networkWait.attempts} 次等待，不消耗任务自动重试次数）`
+              : `等待网络重连（第 ${recoveryState.networkWait.attempts} 次${recoveryState.networkWait.nextRetryAt ? `，预计 ${recoveryState.networkWait.nextRetryAt} 重试` : ""}，不消耗任务自动重试次数）`,
+          });
+        }
+        break;
+      }
+      case "response.recovery": {
+        const attempts = (Number(event.compactions) || 0) + (Number(event.corrections) || 0);
+        recoveryState.requestRecovery = {
+          active: true,
+          attempts: Math.max(recoveryState.requestRecovery.attempts + 1, attempts),
+          lastCategory: event.category || null,
+          state: "retrying",
+        };
+        addRecord({
+          key: `request-recovery:${recordCounter + 1}`,
+          timestamp,
+          kind: "checkpoint",
+          eventType: "response.recovery",
+          status: "completed",
+          detail: `单次请求恢复（第 ${recoveryState.requestRecovery.attempts} 次 · ${event.category || "repair"}，不影响任务自动重试次数）`,
+        });
+        break;
+      }
       case "turn.started":
+        if (Number(event.automaticRetryAttempt) > 0) {
+          recoveryState.taskAutoRetry = {
+            active: true,
+            attempt: Number(event.automaticRetryAttempt),
+            limit: Number(event.automaticRetryLimit) || null,
+          };
+        }
         status = "running";
         phase = "preparing";
         addRecord({
@@ -415,6 +487,8 @@ export function createWitnessMonitor({
         });
         break;
       case "response.reset":
+        closeNetworkWait(timestamp);
+        if (event.phase !== "bounded-recovery") recoveryState.requestRecovery.active = false;
         if (status === "waiting") status = "running";
         phase = event.phase === "self-check" ? "self-check" : "work";
         clearRequestRecovery(null, timestamp);
@@ -747,6 +821,7 @@ export function createWitnessMonitor({
         });
         break;
       case "control.resumed":
+        closeNetworkWait(timestamp);
         status = "running";
         pauseReasons = [];
         if (pauseStartedAt != null) {
@@ -818,11 +893,16 @@ export function createWitnessMonitor({
     const active = records.filter((record) =>
       ["running", "waiting"].includes(record.status),
     );
+    let changed = false;
     for (const record of active) {
       const age = timestamp - Date.parse(record.startedAt);
       const idle = timestamp - Date.parse(record.lastActivityAt || record.startedAt);
-      if (age >= LONG_RUNNING_MS) record.longRunning = true;
+      if (age >= LONG_RUNNING_MS && !record.longRunning) {
+        record.longRunning = true;
+        changed = true;
+      }
       if (idle >= STALLED_MS && record.status !== "waiting" && record.kind !== 'thinking') {
+        changed ||= !alerts.some(alert => alert.code === `stalled:${record.id}`);
         addAlert({
           code: `stalled:${record.id}`,
           severity: "warning",
@@ -831,7 +911,7 @@ export function createWitnessMonitor({
         });
       }
     }
-    publish("heartbeat");
+    publish("heartbeat", !changed);
   };
 
   const interval =

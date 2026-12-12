@@ -1,7 +1,8 @@
 // A retry continues the selected execution, even if it failed without the app
 // restarting. `recoverable` is only a startup decoration, not the source of truth.
 export function taskContinuationRequest(task, message) {
-  const recoveryRunId = message?.recoverable?.runId || message?.runId;
+  if (message?.preJournalFailure && !message?.recoverable?.runId && !message?.retryCheckpointId && task?.id && message?.id && !message?.anchorRestoredAt) return { taskId: task.id, retryAssistantId: message.id, retrySourceUserId: message.sourceUserId || '', recoveryRunId: '', retryMode: 'resend', force: true };
+  const recoveryRunId = message?.recoverable?.runId || message?.retryCheckpointId || message?.runId;
   if (!task?.id || !message?.id || !recoveryRunId || message.anchorRestoredAt) {
     throw new Error(message?.anchorRestoredAt
       ? '这一轮已回退，不能从旧检查点继续；请根据当前文件发起新要求。'
@@ -69,8 +70,23 @@ export async function prepareTaskRetry({
     if (!canProceed()) return { ready: false, reason: "cancelled", removedRunIds: [] };
     let matchingMainRuns = activeTaskRuns(mainSnapshot, taskId);
     const hasNewerRun = () => expectedRunId && matchingMainRuns.some(run => run.runId !== expectedRunId);
+    // Paused tools drain in place. Never cancel a command just to switch models.
+    while (expectedRunId && !hasNewerRun() && matchingMainRuns.some(run =>
+      run.paused && run.activeTools > 0 && !run.pendingApprovals && !run.pauseReasons?.includes('clarification'))) {
+      await sleep(500);
+      if (!canProceed()) return { ready: false, reason: 'cancelled', removedRunIds: [] };
+      try {
+        const snapshot = await listActiveRuns();
+        if (!Array.isArray(snapshot)) throw new Error("Invalid active run snapshot");
+        matchingMainRuns = activeTaskRuns(snapshot, taskId);
+      } catch {
+        return { ready: false, reason: 'main-status-unavailable', removedRunIds: [] };
+      }
+      if (!matchingMainRuns.length || !canProceed()) return { ready: false, reason: 'cancelled', removedRunIds: [] };
+    }
     if (hasNewerRun()) return { ready: false, reason: 'task-still-active', removedRunIds: [] };
     if (!matchingMainRuns.length) {
+      if (expectedRunId) return { ready: false, reason: 'cancelled', removedRunIds: [] };
       return {
         ready: true,
         reason: "main-confirmed-idle",

@@ -42,7 +42,9 @@ export function adaptiveHistory(history, latest, {archiveHistoricalUsers=false}=
     const projected = history.slice(0,latest).flatMap(m=>{
       const parts = Array.isArray(m.content) ? m.content : null;
       const original = parts ? parts.filter(p=>p.type==='text').map(p=>p.text).join('\n') : m.content;
-      const images = parts?.filter(p=>p.type==='image_url').length || 0;
+      const images = Array.isArray(m.aporiaHistoryImages)
+        ? m.aporiaHistoryImages.length
+        : (parts?.filter(p=>p.type==='image_url').length || 0);
       const text=typeof original==='string' ? original.trim() : '';
       const archive = !m.aporiaPinned && !m.tool_calls?.length &&
         (m.role==='assistant' || (isHumanMessage(m) && (m.aporiaSupersededBy || ordinaryHistoricalUser(text))));
@@ -97,7 +99,7 @@ export function syncAdaptiveGuidance(conversation, definitions, state, { appendO
     'For a file handoff, lead with the result and link verified workspace files as [label](<relative/path>) rather than inline code. Keep material failures and next actions visible; do not repeat execution logs or add generic missing-test disclaimers.');
   if (names.has('delegate_subagent')) lines.push(
     'Delegate only useful independent work. Collect and review required results; accepted reports unlock dependent work. Workers cannot exceed parent authorization. Native edits require explicit write_scopes and conflict-checked integration. Git worktrees are not OS sandboxes. Commands respect the configured delegated scope. Keep parent integration and evidence review separate.',
-    'Available roles: '+JSON.stringify(state.roles.filter(r=>r.enabled).map(r=>({id:r.id,name:r.name,purpose:r.description.slice(0,180)}))));
+    'Available roles: '+JSON.stringify(state.roles.filter(r=>r.enabled).map(r=>({id:r.id,name:r.name,purpose:r.description.slice(0,Math.min(150,Math.floor(3200/state.roles.length)))}))));
   if (names.has('manage_agent_role')) lines.push('Role changes require explicit human approval. Use list_agent_roles and manage_agent_role only; never edit role storage directly.');
   if (names.has('finish_task')) lines.push(USER_FACING_DELIVERY_GUIDANCE);
   if (names.has('request_user_input') && state.clarification) lines.push(state.clarification);

@@ -109,7 +109,7 @@ export class WorkbenchBrowserSession {
     this.controlRevision = 0;
     this.view = new WebContentsView({ webPreferences: {
       partition: profilePartition || `workbench-${randomUUID()}`, nodeIntegration: false, contextIsolation: true,
-      sandbox: true, webSecurity: true, backgroundThrottling: false,
+      sandbox: true, webSecurity: true, backgroundThrottling: true,
     } });
     this.wc = this.view.webContents;
     this.wc.session.setPermissionRequestHandler((_wc, _p, callback) => callback(false));

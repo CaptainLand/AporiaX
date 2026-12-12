@@ -204,6 +204,48 @@ export function resolveExecutionBackend({ executionMode = "safe", sandboxStatus 
   });
 }
 
+function classifyReadOnlySearchCommand(command, composed) {
+  if (composed) return null;
+  if (/[`$]|\{|\}/.test(command)) return null;
+  if (/^\s*git(?:\.exe)?\s+(?:log|show|grep|diff|status)(?:\s|$)/i.test(command)) {
+    if (/(?:^|\s)(?:-c\b|--config\b|--ext-diff\b|--textconv\b|--exec\b|--upload-pack\b|--receive-pack\b|--output(?:=|\s|$))/i.test(command)) {
+      return null;
+    }
+    return {
+      action: "allow",
+      risk: "low",
+      category: "git-read",
+      reason: "The command only inspects Git state or history.",
+    };
+  }
+  if (/^\s*rg(?:\.exe)?(?:\s|$)/i.test(command)) {
+    if (/(?:^|\s)--pre(?:-glob)?(?:=|\s|$)/i.test(command)) return null;
+    return {
+      action: "allow",
+      risk: "low",
+      category: "read-only-search",
+      reason: "The command only performs read-only text search.",
+    };
+  }
+  if (/^\s*(?:grep|egrep|fgrep|findstr)(?:\.exe)?(?:\s|$)/i.test(command)) {
+    return {
+      action: "allow",
+      risk: "low",
+      category: "read-only-search",
+      reason: "The command only performs read-only text search.",
+    };
+  }
+  if (/^\s*Select-String(?:\s|$)/i.test(command)) {
+    return {
+      action: "allow",
+      risk: "low",
+      category: "read-only-search",
+      reason: "The command only performs read-only text search.",
+    };
+  }
+  return null;
+}
+
 export function classifyCommandPermission(command, { executionMode = "safe" } = {}) {
   const normalizedCommand = String(command || "").trim();
   const mode = normalizeExecutionMode(executionMode);
@@ -218,6 +260,8 @@ export function classifyCommandPermission(command, { executionMode = "safe" } = 
   }
 
   const composed = hasShellComposition(normalizedCommand, mode === 'isolated' ? 'linux' : process.platform);
+  const readOnlySearch = classifyReadOnlySearchCommand(normalizedCommand, composed);
+  if (readOnlySearch) return Object.freeze({ ...readOnlySearch, executionMode: mode });
   for (const rule of RULES) {
     if (rule.action === "allow" && composed) continue;
     if (rule.patterns.some((pattern) => pattern.test(normalizedCommand))) {

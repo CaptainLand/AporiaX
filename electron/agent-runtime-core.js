@@ -126,7 +126,7 @@ import {
 } from "./runtime/native-tool-catalog.js";
 export { sanitizeConversation } from "./runtime/conversation.js";
 export { getPendingSelfCheckPaths } from "./runtime/self-check-evidence.js";
-import { contentHash, commandOutputPreview, compactArchivedVerification, recordReadEvidence, recordVerification, refreshVerification, verificationVersion } from "./runtime/evidence-ledger.js";
+import { contentHash, commandOutputPreview, compactArchivedVerification, compactArchivedNative, recordReadEvidence, recordVerification, refreshVerification, verificationVersion } from "./runtime/evidence-ledger.js";
 import { createWorkspaceSkillInstaller } from './runtime/workspace-skill-install.js';
 import { createFullAutoApproval } from "./runtime/full-auto-approval.js";
 import { APPROVE_ALL_MODE } from '../shared/approval-modes.js';
@@ -158,8 +158,10 @@ import {
 import {
   compactConversationForRequest as compactManagedConversation,
   createProjectMemoryStore,
+  resolveContextWindowTokens,
   createTokenAccounting,
   estimateConversationTokens as estimateManagedConversationTokens,
+  estimateToolDefinitionsTokens,
   loadProjectInstructionContext,
   mergeTokenUsage,
   recordProviderUsage,
@@ -1118,6 +1120,10 @@ export async function runHarness({
   themeManagement = null,
   skillManagement = null,
   resolveAgentModel = null,
+  resolveHistoryImage = null,
+  hydrateHistory = null,
+  automaticRetryAttempt = 0,
+  automaticRetryLimit = null,
 }) {
   const externalPolicy = currentLocalControlPolicy();
   // This unforgeable host-injected capability is never inherited by planners,
@@ -1185,10 +1191,7 @@ export async function runHarness({
     model: modelConfig,
     onEvent: emit,
   });
-  const contextWindowTokens = Math.max(
-    32_000,
-    Number(modelConfig.contextWindow || DEFAULT_CONTEXT_WINDOW_TOKENS),
-  );
+  const contextWindowTokens = resolveContextWindowTokens(modelConfig.contextWindow, DEFAULT_CONTEXT_WINDOW_TOKENS);
 
   const hasWorkspace =
     typeof workspacePath === "string" && Boolean(workspacePath.trim());
@@ -1299,23 +1302,26 @@ export async function runHarness({
     );
   const browserEnabled = extensionPolicy?.browser !== false;
   const localPreviewVerification = supportsLocalPreviewVerification(providerConfig) && browserEnabled && !externalPolicy && !memberRole && acceptanceScope === 'task';
-  const workbenchResources = temporaryChat ? null : acquireWorkbenchResources({ runId, taskId, workspacePath: workspaceRoot || workspacePath || "", emit,
+  let workbenchResources, browserRuntime, webRuntime, processManager, lspManager, unsubscribeClarification,
+    safeDependencySession, mcpRuntime, abortSubagents, unregisterWorkerControls;
+  try {
+  workbenchResources = temporaryChat ? null : acquireWorkbenchResources({ runId, taskId, workspacePath: workspaceRoot || workspacePath || "", emit,
     ...(localPreviewVerification ? { localPreviewVerification: true } : {}) });
-  const browserRuntime = workbenchResources?.browserRuntime || createBrowserRuntime();
+  browserRuntime = workbenchResources?.browserRuntime || createBrowserRuntime();
   const previewStepAllowed = name => getToolPermission(permissionPolicy, name) !== 'deny' && isLocalControlToolAvailable(name);
   const previewVerificationTool = hasWorkspace && localPreviewVerification && isHandsFreeApproval(effectiveApprovalMode) &&
     previewStepAllowed('browser_open') && previewStepAllowed('present_to_user') &&
     typeof browserRuntime.bindPreviewTest === 'function' ? previewTestDefinition(previewStepAllowed) : null;
-  const webRuntime = webRuntimeFactory();
-  const processManager = workbenchResources?.processManager || createPersistentProcessManager({ emit });
-  const lspManager = workspaceRoot
+  webRuntime = webRuntimeFactory();
+  processManager = workbenchResources?.processManager || createPersistentProcessManager({ emit });
+  lspManager = workspaceRoot
     ? createLspManager({ workspaceRoot, emit, signal })
     : null;
   witness = createWitnessMonitor({ emit: forwardEvent, control, initialAgentActivity: recoveryContext?.contexts?.[recoveryContext.runId]?.agentActivity });
   if (effectiveApprovalMode === APPROVE_ALL_MODE) emit({ type: 'approval.mode.enabled', mode: APPROVE_ALL_MODE });
-  const unsubscribeClarification = clarification?.subscribe(event => witness.observe(event));
+  unsubscribeClarification = clarification?.subscribe(event => witness.observe(event));
   const sandboxRecoveries = [];
-  const safeDependencySession = createSafeDependencySession();
+  safeDependencySession = createSafeDependencySession();
   const commandSandboxExecutor = async (request = {}) => {
     const command = String(request.command || "").trim();
     const result = await sandboxExecutor({
@@ -1370,7 +1376,7 @@ export async function runHarness({
     for (const id of restoredSelection.unresolved || []) emit({ type: "mcp.config.warning", error: `Recovered MCP server is not available: ${id}` });
   }
   if (extensionPolicy?.mcp === false) mcpServers = [];
-  const mcpRuntime = createMcpRuntime({
+  mcpRuntime = createMcpRuntime({
     servers: Array.isArray(mcpServers) ? mcpServers : [],
     emit,
     capabilityRegistry,
@@ -1419,17 +1425,25 @@ export async function runHarness({
     ? ([2,3].includes(savedProfile) && adaptiveAvailable ? savedProfile : savedProfile >= 1 ? 1 : 0)
     : (adaptiveAvailable ? 3 : 1);
   const adaptivePrompt = promptProfile >= 2;
+  // The effective profile is only known after capability and policy resolution.
+  if (promptProfile < 3 && provider.supportsImages && hydrateHistory) messages = await hydrateHistory(messages);
   const stabilizeResponsesPrefix = provider.kind === 'chatgpt-personal';
+  const stabilizePrefix = true;
   const requestRoute = adaptivePrompt ? 'adaptive' : classifyTaskRequest(messages);
   const menu = taskToolMenu(!recoveryContext && canDiscoverTools && (adaptivePrompt || requestRoute === 'standalone-question'),
     canDiscoverTools && (savedProfile < 2 || adaptivePrompt) ? savedMenu : undefined,
-    { adaptive: adaptivePrompt, stableGroupOrder: stabilizeResponsesPrefix, pairWorkspaceTools: stabilizeResponsesPrefix });
+    { adaptive: adaptivePrompt, stableGroupOrder: stabilizePrefix, pairWorkspaceTools: stabilizeResponsesPrefix });
   const availableDefinitions = () => [...resolveToolDefinitions(), ...(previewVerificationTool ? [previewVerificationTool] : []), ...mcpRuntime.toolDefinitions(permission)].map(tool =>
     promptProfile >= 3 && tool.function.name === 'read_conversation_history' ? ADAPTIVE_HISTORY_TOOL : tool);
   let enabledToolDefinitions = provider.supportsTools ? menu.project(availableDefinitions()) : [];
+  const retainedOptions = name => ['read_file', 'browser_snapshot', 'run_command'].includes(name) &&
+    isLocalControlToolAvailable('mcp_read_result') && permissionPolicy.mcp_read_result !== 'deny' &&
+    enabledToolDefinitions.some(def => def.function.name === 'mcp_read_result')
+      ? { projectArchived: result => compactArchivedNative(name, result) } : undefined;
   emit({
     type: "turn.started",
     continuing: Boolean(recoveryContext),
+    ...(automaticRetryAttempt > 0 ? { automaticRetryAttempt, automaticRetryLimit } : {}),
     provider: provider.id,
     providerName: provider.name,
     model: modelId,
@@ -1465,6 +1479,7 @@ export async function runHarness({
   const sanitizedHistory = sanitizeConversation(baseMessages, {
     supportsImages: provider.supportsImages,
     keepSocialHistory: adaptivePrompt,
+    deferHistoricalImages: promptProfile >= 3 && !recoveryContext,
   }).map((message, index) => ({ ...message, aporiaHistoryIndex: index }));
   let supportsImages = Boolean(provider.supportsImages);
   let visionFallbackAttempted = false;
@@ -1539,7 +1554,7 @@ export async function runHarness({
     };
     return [
       temporaryChat ? TEMPORARY_CHAT_PROMPT : memberRole ? `You are ${memberRole.name}, working on a separately authorized team-member job, not the main task. Your role ID is ${memberRole.id}. Do not delegate, modify the main task, or claim another member's work.\n${memberRole.persona || ''}\nReport the result briefly, with evidence and remaining limitations. All writes are in this job's retained copy, NOT applied to the user's source project.` : "You are AporiaX, a local coding and productivity agent.",
-      guide.roles ? `Configured professional roles (use their id as delegate_subagent.role; disabled roles are unavailable): ${JSON.stringify(roles.filter(p => p.enabled).map(p => ({ id: p.id, name: p.name, responsibility: p.description.slice(0, 500), execution: p.template, skills: p.skills, knowledge: p.knowledge, maxRounds: p.maxRounds, model: p.model, thinking: p.thinking })))}` : "",
+      guide.roles ? `Enabled roles (delegate by id; list_agent_roles for details): ${JSON.stringify(roles.filter(p => p.enabled).map(p => [p.id,p.template,p.description.slice(0,Math.min(140,Math.floor(3200/roles.length)))]))}` : "",
       guide.roles && !temporaryChat ? "Choose a suitable configured role only when delegation helps. Independent tasks may run concurrently; pass depends_on with existing worker IDs for dependent work. Review and accept dependency reports to unblock waiting workers. Do not repeatedly poll the model for worker progress. Role budgets, model settings and permissions are user-owned and cannot be raised by delegation." : "",
       ...(guide.roleAdmin && roleTools ? ["When the user asks to create, edit or delete a reusable professional role, inspect list_agent_roles then propose a single manage_agent_role change. The UI must obtain explicit human approval for every change, including full-auto. Do not use shell/file tools to edit role storage. Rejected changes must not be retried without new user direction. Built-in roles are protected. Saved changes apply to later delegations; existing workers and parent task permissions/budgets are unchanged. list_agent_roles is authoritative over the initial role list above."] : []),
       `Reply to the user in ${responseLanguage}. Keep file paths, command names, source code, API identifiers, and user-provided proper nouns unchanged.`,
@@ -1640,7 +1655,7 @@ export async function runHarness({
       : commandUsesLocalSandbox
         ? "Commands use a temporary workspace copy with conflict-checked syncing. This shares host network and process permissions, not OS isolation."
         : "Host commands require the effective approvals and granted scope. Do not claim isolation.",
-  }, { appendOnly: stabilizeResponsesPrefix });
+  }, { appendOnly: stabilizePrefix });
 
   const restoredClarifications = clarification ? await clarification.restore() : [];
   const savedMain = savedCandidate?.kind === "main" ? savedCandidate : null;
@@ -1726,12 +1741,7 @@ export async function runHarness({
   const contextCheckpoints = savedMain?.contextCheckpoints || [];
   const tokenAccounting = createTokenAccounting();
   tokenAccounting.providerOverheadTokens =
-    estimateManagedConversationTokens([
-      {
-        role: "system",
-        content: JSON.stringify(enabledToolDefinitions),
-      },
-    ]);
+    estimateToolDefinitionsTokens(enabledToolDefinitions);
   const subagents = new Map();
   const roleCoordinator = createRoleCoordinator(subagents, signal, roleSnapshot, () => verificationVersion(changeMap));
   const roleTotal = createRoleLedger(savedMain?.roleTotal);
@@ -1740,7 +1750,7 @@ export async function runHarness({
     ...((messages || []).findLast(isHumanMessage)?.activatedSkills || []).map(skill => skill.name)]);
   let workerReviewContinuations = savedMain?.workerReviewContinuations || 0;
   const subagentController = new AbortController();
-  const abortSubagents = () => subagentController.abort();
+  abortSubagents = () => subagentController.abort();
   signal?.addEventListener("abort", abortSubagents, { once: true });
   let subagentCounter = savedMain?.subagentCounter || 0;
   const priorPlan = savedMain?.plan || recoveryContext?.checkpoint?.main?.plan;
@@ -1880,6 +1890,7 @@ export async function runHarness({
     await mcpRuntime.setServers(mcpServers, { retryServerIds: mcpSelection.retryServerIds });
     for (const id of mcpSelection.unresolved || []) emit({ type: "mcp.config.warning", error: `Mentioned MCP server is not available: ${id}` });
     const sanitizedSteering = sanitizeConversation(steeringMessages, {
+      strictAllImages: true,
       supportsImages,
     });
     if (!sanitizedSteering.length) return;
@@ -1948,6 +1959,11 @@ export async function runHarness({
     await applySteeringMessages(carriedPendingSteering);
   }
 
+  const pendingScopedInstructions = [];
+  const flushPendingScopedInstructions = () => {
+    if (!pendingScopedInstructions.length) return;
+    conversation.push(...pendingScopedInstructions.splice(0));
+  };
   const loadScopedContextForToolCalls = async (toolCalls) => {
     const retryAfterInstructions = new Set();
     retryAfterInstructions.errors = new Map();
@@ -1966,9 +1982,8 @@ export async function runHarness({
         continue; // Never execute a mutation with missing instructions.
       }
       if (!scoped.content) continue;
-      let insertAt = 0;
-      while (conversation[insertAt]?.role === "system") insertAt += 1;
-      conversation.splice(insertAt, 0, {
+      // Queue for tail append after tool receipts settle so the cached prompt prefix never splices.
+      pendingScopedInstructions.push({
         role: "system",
         content: `Scoped project instructions loaded for ${paths.join(", ")}:\n${scoped.content}`,
       });
@@ -2339,7 +2354,7 @@ export async function runHarness({
     if (record.status === 'running') return { agentId, status: 'guidance_queued', recoveryCheckRestarted: retryModelResponseRecovery(control, agentId) };
     return startSubagent({ ...record.input, role: record.input.profileId || record.role, task: guidance, background: true }, '', { resumeRecord: record });
   };
-  const unregisterWorkerControls = registerWorkerControls({ runId, taskId,
+  unregisterWorkerControls = registerWorkerControls({ runId, taskId,
     list: () => [...subagents.values()].map(workerSummary), steer: request => controlChild('steer', request), stop: request => controlChild('stop', request) });
 
   const curateProjectUnderstanding = async ({ finalAnswer, changes, onStarted }) => {
@@ -2758,13 +2773,16 @@ export async function runHarness({
         if (JSON.stringify(nextDefinitions) !== JSON.stringify(enabledToolDefinitions)) {
           previousPersonalCache = null;
           enabledToolDefinitions = nextDefinitions;
-          if (promptProfile === 1) conversation[0].content = buildMainInstructions(enabledToolDefinitions);
-          tokenAccounting.providerOverheadTokens = estimateManagedConversationTokens([{ role: "system", content: JSON.stringify(enabledToolDefinitions) }]);
+          if (promptProfile === 1) {
+            const update = "Available tools updated; use the current schemas: " + enabledToolDefinitions.map(t => t.function.name).join(", ");
+            if (conversation.findLast(m => m.role === "system")?.content !== update) conversation.push({role:"system", aporiaSource:"retrieval", content:update});
+          }
+          tokenAccounting.providerOverheadTokens = estimateToolDefinitionsTokens(enabledToolDefinitions);
           emit({ type: "turn.tools.updated", tools: enabledToolDefinitions.map((item) => item.function.name) });
         }
       }
       if (adaptivePrompt) syncPromptModules();
-      if (promptProfile >= 3) syncConversationHistoryImages(conversation,inputHistory,supportsImages);
+      if (promptProfile >= 3) await syncConversationHistoryImages(conversation, inputHistory, supportsImages, { resolveHistoryImage });
       const completedReviewFeedback = await consumeProgressiveReviewJob();
       if (completedReviewFeedback) {
         conversation.push(harnessFeedback(completedReviewFeedback));
@@ -2775,6 +2793,7 @@ export async function runHarness({
         phase: selfCheck.started ? 'self-check' : 'work',
       });
       await appendBrowserVisualEvidence(conversation, { supportsImages, providerId: providerConfig.id, modelId, signal });
+      flushPendingScopedInstructions();
       const memoryFacts = []; // Knowledge is only returned by explicit project_knowledge calls.
       const relevantDurableContext = upsertRelevantContextMessage(
         conversation,
@@ -2785,7 +2804,7 @@ export async function runHarness({
         },
       );
       taskBrief.inject(conversation, { version: verificationVersion(changeMap), acceptance: taskAcceptance.briefing(),
-        strategy: strategyHistory.briefing(), appendOnly: stabilizeResponsesPrefix });
+        strategy: strategyHistory.briefing(), appendOnly: stabilizePrefix });
       if (step === 0) await persistMainContext(); // Save initial originals before any compaction; later boundaries already persist new input.
       if (stabilizeResponsesPrefix && !plainReplyRequest) {
         const fileCheckpoint = await checkpointResponsesFileWrites({
@@ -2807,6 +2826,7 @@ export async function runHarness({
         onEvent: emit,
         contextCheckpoints,
         contextWindowTokens,
+        maxOutputTokens: modelConfig?.maxOutputTokens ?? providerConfig?.maxOutputTokens ?? null,
         accounting: tokenAccounting,
         plan,
         relevantMemory: relevantDurableContext,
@@ -3334,7 +3354,7 @@ export async function runHarness({
         );
         for (const outcome of parallelResults) {
           const { toolCall, result, success, detail } = outcome;
-          const modelResult = await mcpRuntime.retainNativeResult(result.modelResult);
+          const modelResult = await mcpRuntime.retainNativeResult(result.modelResult, retainedOptions(toolCall.function.name));
           observeToolProgress(toolCall, modelResult);
           recordInspectedChange(selfCheck, changeMap, toolCall.function.name, modelResult);
           steps.push({
@@ -3768,7 +3788,7 @@ export async function runHarness({
           mcpRuntime.toolDefinitions(permission).some(def => def.function.name === 'mcp_read_result');
         const modelResult = isMcpToolName(toolCall.function.name)
           ? result.modelResult : await mcpRuntime.retainNativeResult(result.modelResult,
-            pageableVerification ? { archiveAbove: 3200, projectArchived: compactArchivedVerification } : undefined);
+            pageableVerification ? { archiveAbove: 3200, projectArchived: compactArchivedVerification } : retainedOptions(toolCall.function.name));
         observeToolProgress(toolCall, modelResult, result?.changes || (result?.change ? [result.change] : []));
         const stepDetail = formatToolStepDetail(
           toolCall.function.name,
@@ -4011,18 +4031,18 @@ export async function runHarness({
     failedResult.witness = witness.snapshot();
     failedResult.content = appendSandboxRecoveryNotice(failedResult.content, sandboxRecoveries, language);
     return failedResult;
+  }
   } finally {
-    unregisterWorkerControls();
-    webRuntime.clear();
-    forwardEvent({ type: "loop.metrics", metrics: loopMetrics.snapshot() });
-    await safeDependencySession.close();
-    await lspManager?.closeAll().catch(() => undefined);
-    if (workbenchResources) await workbenchResources.release({ aborted: Boolean(signal?.aborted) }).catch((error) => forwardEvent({ type: "workbench.cleanup.failed", error: error.message }));
-    else await processManager.closeAll().catch(() => undefined);
-    await mcpRuntime.close().catch(() => undefined);
-    if (!workbenchResources) await browserRuntime.close().catch(() => undefined);
-    witness?.dispose();
-    unsubscribeClarification?.();
+    if (abortSubagents) signal?.removeEventListener("abort", abortSubagents);
+    for (const release of [
+      unregisterWorkerControls, unsubscribeClarification, () => witness?.dispose(),
+      () => webRuntime?.clear(), () => forwardEvent({ type: "loop.metrics", metrics: loopMetrics.snapshot() }),
+      () => safeDependencySession?.close(), () => lspManager?.closeAll(),
+      () => workbenchResources ? workbenchResources.release({ aborted: Boolean(signal?.aborted) }) : processManager?.closeAll(),
+      () => mcpRuntime?.close(), () => !workbenchResources && browserRuntime?.close(),
+    ]) {
+      try { await release?.(); } catch (error) { console.warn("Harness cleanup failed", error?.code || error?.name); }
+    }
   }
 }
 

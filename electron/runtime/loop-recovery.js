@@ -125,12 +125,18 @@ export async function completeLoopRequest({ conversation, contextCheckpoints, ac
         continue;
       }
       if (control && (error?.code === "TASK_SUSPENDED" || isTemporaryNetworkError(error))) {
-        if (error.code !== "TASK_SUSPENDED") control.waitForNetwork();
+        const waitInfo = error.code !== "TASK_SUSPENDED" ? control.waitForNetwork() : null;
         await saveRuntimeCheckpoint({ scopeId: "incomplete-response:" + scopeId, phase: "suspended-response",
           incomplete: true, content: error.partialMessage?.content || "", usage: error.attemptUsage || error.usage || null,
           usageIncomplete: !error.usage, toolCallsExecuted: false });
         await persist();
-        onEvent({ type: "response.suspended", incomplete: true, usageIncomplete: !error.usage });
+        onEvent({
+          type: "response.suspended",
+          incomplete: true,
+          usageIncomplete: !error.usage,
+          kind: waitInfo ? "network-wait" : "environment-suspended",
+          ...(waitInfo ? { attempts: waitInfo.attempts, nextRetryAt: waitInfo.nextRetryAt, delayMs: waitInfo.delayMs, offline: waitInfo.offline } : {}),
+        });
         await control.waitIfPaused(signal);
         // Resume the same logical request/key using confirmed history, never partial calls.
         onEvent({ type: "response.reset", phase: "environment-recovery" });

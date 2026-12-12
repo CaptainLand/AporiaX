@@ -167,9 +167,15 @@ try {
   contextWindow = 4096;
   assert.equal(chat.send("再聊聊之前的话题", "zh-CN"), true);
   await wait(() => !snapshot.busy);
+  assert.equal(snapshot.messages.at(-1).status, "done", "Long history trims outbound request only instead of failing");
+  assert.equal(snapshot.messages[0].content, longMessage, "Local full transcript must be preserved verbatim");
+  assert.equal(wire.length, count + 1);
+  assert.equal(wire.at(-1).messages.some(m => m.content === longMessage), false, "Oversized old message trimmed outbound");
+  const countBeforeOversized = wire.length;
+  assert.equal(chat.send(longMessage, "zh-CN"), true);
+  await wait(() => !snapshot.busy);
   assert.match(snapshot.messages.at(-1).notice, /超出当前模型的上下文容量/);
-  assert.equal(snapshot.messages[0].content, longMessage);
-  assert.equal(wire.length, count, "Do not silently drop old messages to fit");
+  assert.equal(wire.length, countBeforeOversized, "Single prompt exceeding model window still errors locally");
   assert.deepEqual(dialogueRequests, []);
   contextWindow = undefined;
   const beforeDialogue = contextRequests.length;

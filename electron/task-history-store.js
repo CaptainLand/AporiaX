@@ -5,6 +5,7 @@ import {
   readFile,
   readdir,
   rename,
+  stat,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -222,11 +223,18 @@ export function createTaskHistoryStore(
     catch (error) { if (error.code === "ENOENT") return []; throw error; }
   }
 
+  const validatedFiles = new Map();
+  async function fingerprint(path) {
+    const s = await stat(path, { bigint: true });
+    return [s.ino, s.size, s.ctimeNs, s.mtimeNs].join(":");
+  }
   async function readTaskFile(taskId) {
     try {
+      const stamp = await fingerprint(taskPath(taskId));
       const parsed = JSON.parse(await readFile(taskPath(taskId), "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || parsed.id !== taskId)
         throw new Error("Invalid task record or mismatched id.");
+      validatedFiles.set(taskId, stamp);
       return parsed;
     } catch (error) {
       if (error.code === "ENOENT") return null;
@@ -236,11 +244,10 @@ export function createTaskHistoryStore(
     }
   }
 
-  async function migrateLegacyIfNeeded() {
+  async function migrateLegacyIfNeeded(index) {
     let migration = null;
     try { migration = JSON.parse(await readFile(migrationPath, "utf8")); }
     catch (error) { if (error.code !== "ENOENT") { diagnose("TASK_MIGRATION_CORRUPT", migrationPath, error); return; } }
-    const index = await readIndex();
     if (damagedIndex || migration?.status === "completed" || (index && !migration)) return;
     let legacy, legacyPath = "", sourceHash;
     for (const candidate of legacyPaths) {
@@ -273,6 +280,7 @@ export function createTaskHistoryStore(
       records.push(existing || task);
     }
     const result = await saveTasksInternal(records, { migration: true });
+    loadedIndex = await readIndex();
     migration.pending = result.failed.map((task) => task.id === "(missing)" ? "" : task.id);
     migration.status = migration.pending.length ? "partial" : "completed";
     await atomicWrite(migrationPath, JSON.stringify(migration));
@@ -288,17 +296,22 @@ export function createTaskHistoryStore(
     } catch (error) { diagnose("TASK_MIGRATION_ARCHIVE_FAILED", legacyPath, error); }
   }
 
+  let loadedIndex;
   async function loadTasksInternal() {
     diagnostics = []; damagedTasks.clear(); damagedIndex = false;
-    await migrateLegacyIfNeeded();
-    const index = await readIndex();
+    loadedIndex = await readIndex();
+    await migrateLegacyIfNeeded(loadedIndex);
+    const index = loadedIndex;
     const ids = index?.taskIds ?? await scanTaskIds();
     if (!index && !ids.length && !damagedIndex && !diagnostics.length) return null;
     const tasks = [];
-    for (const id of ids) {
-      const task = await readTaskFile(id);
-      if (task) tasks.push(hydrateTask(task));
-      else if (!damagedTasks.has(id)) diagnose("TASK_FILE_MISSING", taskPath(id), "Indexed task is missing; index entry retained.");
+    for (let start = 0; start < ids.length; start += 4) {
+      const batch = ids.slice(start, start + 4);
+      const rows = await Promise.all(batch.map(readTaskFile));
+      for (const [i,id] of batch.entries()) {
+        if (rows[i]) tasks.push(hydrateTask(rows[i]));
+        else if (!damagedTasks.has(id)) diagnose("TASK_FILE_MISSING", taskPath(id), "Indexed task is missing; index entry retained.");
+      }
     }
     return tasks;
   }
@@ -333,9 +346,11 @@ export function createTaskHistoryStore(
         const destination = taskPath(taskId);
         let previous;
         try {
-          previous = await readFile(destination, "utf8");
-          const record = JSON.parse(previous);
-          if (!record || record.id !== taskId) throw new Error("Invalid existing task record.");
+          if (validatedFiles.get(taskId) !== await fingerprint(destination)) {
+            previous = await readFile(destination, "utf8");
+            const record = JSON.parse(previous);
+            if (!record || record.id !== taskId) throw new Error("Invalid existing task record.");
+          }
         } catch (error) {
           if (error.code !== "ENOENT") {
             damagedTasks.add(taskId);
@@ -343,6 +358,7 @@ export function createTaskHistoryStore(
           }
         }
         if (previous !== serialized) await atomicWrite(destination, serialized);
+        validatedFiles.set(taskId, await fingerprint(destination));
         ids.add(taskId); saved.push(taskId);
       } catch (error) { failed.push({ id: taskId, error: error.message, code: error.code || "" }); }
     }
@@ -372,7 +388,7 @@ export function createTaskHistoryStore(
   const loadTasks = () => serializeStorage(root, loadTasksInternal);
   const loadSnapshot = () => serializeStorage(root, async () => {
     const tasks = await loadTasksInternal();
-    return { tasks, revision: (await readIndex())?.revision ?? 0, diagnostics: [...diagnostics], readOnly: damagedIndex };
+    return { tasks, revision: loadedIndex?.revision ?? 0, diagnostics: [...diagnostics], readOnly: damagedIndex };
   });
   const saveTasks = (tasks, options = {}) => {
     // Snapshot at admission, not when the writer eventually acquires the queue.
@@ -382,26 +398,57 @@ export function createTaskHistoryStore(
 
   async function hydrateAttachmentBytes(attachment) {
     if (!attachment?.hash || attachment.dataUrl) return attachment;
-    const blob = await readBlob(attachment.hash);
-    const type = attachment.type || blob.type || "application/octet-stream";
-    return {
-      ...attachment,
-      type,
-      size: attachment.size || blob.size,
-      dataUrl: `data:${type};base64,${blob.buffer.toString("base64")}`,
-    };
+    try {
+      const blob = await readBlob(attachment.hash);
+      const type = attachment.type || blob.type || "application/octet-stream";
+      return {
+        ...attachment,
+        type,
+        size: attachment.size || blob.size,
+        dataUrl: `data:${type};base64,${blob.buffer.toString("base64")}`,
+      };
+    } catch (error) {
+      return {
+        ...attachment,
+        hydrateError: String(error?.code || error?.message || "ATTACHMENT_READ_FAILED"),
+      };
+    }
   }
 
-  async function hydrateMessages(messages) {
+  async function hydrateMessages(messages, { lazyHistoricalImages = false } = {}) {
+    const list = Array.isArray(messages) ? messages : [];
+    let latestUserIndex = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m?.role === "user" && !m.steeringStatus && !m.queued) {
+        latestUserIndex = i;
+        break;
+      }
+    }
     return Promise.all(
-      (Array.isArray(messages) ? messages : []).map(async (message) => ({
-        ...message,
-        attachments: await Promise.all(
-          (Array.isArray(message?.attachments) ? message.attachments : []).map(
-            hydrateAttachmentBytes,
-          ),
-        ),
-      })),
+      list.map(async (message, index) => {
+        if (!Array.isArray(message?.attachments) || !message.attachments.length) {
+          return { ...message, attachments: Array.isArray(message?.attachments) ? message.attachments : [] };
+        }
+        const isCurrentOrPending =
+          index === latestUserIndex ||
+          (message?.role === "user" && message?.steeringStatus === "pending");
+        const attachments = await Promise.all(
+          message.attachments.map((attachment) => {
+            if (
+              lazyHistoricalImages &&
+              !isCurrentOrPending &&
+              attachment?.kind === "image" &&
+              attachment?.hash &&
+              !attachment.dataUrl
+            ) {
+              return { ...attachment, lazyBlobRef: true };
+            }
+            return hydrateAttachmentBytes(attachment);
+          }),
+        );
+        return { ...message, attachments };
+      }),
     );
   }
 
@@ -412,11 +459,14 @@ export function createTaskHistoryStore(
     readBlob,
     persistAttachment,
     persistTask,
+    hydrateAttachment: hydrateAttachmentBytes,
     hydrateMessages,
     loadTask: (id) => readTaskFile(assertTaskId(id)),
     loadTasks,
     loadSnapshot,
     diagnostics: () => [...diagnostics],
     saveTasks,
+    // Invoked only with the main process's private IPC clone.
+    saveIpcSnapshot: (tasks, options) => serializeStorage(root, () => saveTasksInternal(tasks, options)),
   };
 }

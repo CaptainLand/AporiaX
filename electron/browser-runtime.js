@@ -264,6 +264,8 @@ export class AporiaXBrowserRuntime {
 
   async #ensurePage() {
     if (this.active) return this.#page;
+    await this.#context?.close().catch(() => {});
+    this.#context = null;
     await this.#launchBrowser();
     this.#context = await this.#browser.newContext({
       acceptDownloads: false,

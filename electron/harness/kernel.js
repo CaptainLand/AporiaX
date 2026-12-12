@@ -27,7 +27,7 @@ export function createHarnessKernel({
   toolDescriptors = [],
   taskRuntime = null,
 } = {}) {
-  const events = createHarnessEventBus({ onEvent, maxHistory: 2_000 });
+  const events = createHarnessEventBus({ onEvent, maxHistory: 512 });
   const capabilitiesRegistry = createCapabilityRegistry({ eventBus: events });
   const agents = createAgentDefinitionRegistry();
   if (!agents.has("main")) {

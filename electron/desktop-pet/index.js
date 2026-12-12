@@ -33,9 +33,10 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
   let pet = null, loadedWindow = null, lastWire = "", refreshQueued = false, host = null;
   let windowBounds = null, menu = null;
   let dockSide = null;
-  let dragBounds = null, composer = null, pendingContext = null;
+  let dragBounds = null, composer = null, pendingContext = null, moveTween = null;
   let chatTheme = petChatTheme(getWindowAppearance());
   let celebration = "", animationTimer = null;
+  let chatMood = "", chatWasBusy = false, chatReplyTimer = null;
   let outcomes = [], unsubscribers = [];
   let activeProgressRuns = new Set();
   const progressByRun = new Map();
@@ -55,6 +56,31 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
     storage: createDesktopPetChatStore(() => app.getPath("userData")),
     publish: value => {
       if (composer?.ready && !composer.window.isDestroyed()) composer.window.webContents.send("desktop-pet:chat", value);
+      const isBusy = Boolean(value?.busy);
+      if (isBusy) {
+        clearTimeout(chatReplyTimer);
+        chatReplyTimer = null;
+        if (chatMood !== "thinking") { chatMood = "thinking"; queueRefresh(); }
+      } else if (chatWasBusy) {
+        const last = value?.messages?.at(-1);
+        if (last?.role === "assistant" && last.status === "done") {
+          chatMood = "replied";
+          clearTimeout(chatReplyTimer);
+          chatReplyTimer = setTimeout(() => {
+            chatReplyTimer = null;
+            if (chatMood === "replied") { chatMood = ""; queueRefresh(); }
+          }, 900);
+          chatReplyTimer.unref?.();
+          queueRefresh();
+        } else if (chatMood) {
+          chatMood = "";
+          queueRefresh();
+        }
+      } else if (chatMood === "thinking") {
+        chatMood = "";
+        queueRefresh();
+      }
+      chatWasBusy = isBusy;
     },
     publishPreview: value => {
       if (composer?.ready && !composer.window.isDestroyed()) composer.window.webContents.send("desktop-pet:chat-preview", value);
@@ -81,7 +107,7 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
   const publish = () => {
     if (!pet || pet.isDestroyed()) return;
     const { state, pending, unread } = snapshot();
-    const payload = { state, pending, unread, language, dockSide };
+    const payload = { state, pending, unread, language, dockSide, chatMood };
     const wire = JSON.stringify(payload);
     if (lastWire !== wire) {
       pet.webContents.send("desktop-pet:state", payload);
@@ -194,7 +220,50 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
     windowBounds = dockSide ? petAtSide(area, anchor, dockSide) : placePet(area, anchor);
     return dockSide ? petDockFrame(area, windowBounds, dockSide) : windowBounds;
   }
+  function cancelMoveTween() {
+    if (!moveTween) return;
+    clearInterval(moveTween);
+    moveTween = null;
+  }
+  function stopDragPolling(drag = dragBounds) {
+    if (drag?.pollTimer) {
+      clearInterval(drag.pollTimer);
+      drag.pollTimer = null;
+    }
+  }
+  function animatePetTo(target, { duration = 150, onComplete } = {}) {
+    cancelMoveTween();
+    if (!pet || pet.isDestroyed()) return;
+    const from = pet.getBounds();
+    const dx = target.x - from.x;
+    const dy = target.y - from.y;
+    if ((Math.abs(dx) <= 1 && Math.abs(dy) <= 1) || from.width !== target.width || from.height !== target.height) {
+      movePet(target);
+      onComplete?.();
+      return;
+    }
+    const startAt = performance.now();
+    moveTween = setInterval(() => {
+      if (!pet || pet.isDestroyed() || dragBounds) {
+        cancelMoveTween();
+        return;
+      }
+      const progress = Math.min(1, (performance.now() - startAt) / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      movePet({
+        ...target,
+        x: Math.round(from.x + dx * eased),
+        y: Math.round(from.y + dy * eased),
+      });
+      if (progress >= 1) {
+        cancelMoveTween();
+        onComplete?.();
+      }
+    }, 16);
+    moveTween.unref?.();
+  }
   function applyCompactBounds(anchor) {
+    cancelMoveTween();
     movePet(compactFrame(anchor, workAreaFor(anchor)));
     queueRefresh();
   }
@@ -212,6 +281,12 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
     }
   }
   const closePet = () => {
+    cancelMoveTween();
+    stopDragPolling();
+    clearTimeout(chatReplyTimer);
+    chatReplyTimer = null;
+    chatMood = "";
+    chatWasBusy = false;
     progressWindow.close();
     closeComposer();
     const window = pet;
@@ -458,10 +533,19 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
     window.webContents.on("render-process-gone", closeIfCurrent);
     void window.loadURL(chatUrl.href).catch(closeIfCurrent);
   }
+  function composerOrigin() {
+    if (!composer || composer.window.isDestroyed() || !pet || pet.isDestroyed()) return "bottom";
+    const c = composer.window.getBounds();
+    const p = pet.getBounds();
+    if (c.x + c.width <= p.x + 8) return "right";
+    if (c.x >= p.x + p.width - 8) return "left";
+    if (c.y + c.height <= p.y + 8) return "bottom";
+    return "top";
+  }
   function sendComposerLayout() {
     if (!composer?.ready || composer.window.isDestroyed()) return;
     composer.language = language;
-    composer.window.webContents.send("desktop-pet:composer", { compact: !composer.expanded, language, theme: chatTheme });
+    composer.window.webContents.send("desktop-pet:composer", { compact: !composer.expanded, language, theme: chatTheme, origin: composerOrigin() });
   }
   function onWindowTheme(value) {
     const next = petChatTheme(value);
@@ -479,7 +563,7 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
     if (!composer) return;
     const window = composer.window;
     composer = null;
-    if (dragBounds?.window === window) dragBounds = null;
+    if (dragBounds?.window === window) { stopDragPolling(); dragBounds = null; }
     chat.flush();
     if (!window.isDestroyed()) window.destroy();
   }
@@ -522,48 +606,106 @@ export function installDesktopPet({ runtime, events, getMainWindow, getRunMetada
     if (mode === "menu" || current.targets.length > 1) openMenu(current);
     else if (current.targets[0]) goTo(current.targets[0]);
   }
+  function applyDragDelta(drag, x, y) {
+    if (drag.lastX === x && drag.lastY === y) return;
+    drag.lastX = x;
+    drag.lastY = y;
+    if (drag.type === "dock" && dockSide) {
+      if (petDragDelta(drag.side, x) < PET_DOCK_PULL) {
+        windowBounds = petAtSide(drag.area, { ...drag.anchor, y: drag.anchor.y + y }, drag.side);
+        movePet(petDockFrame(drag.area, windowBounds, drag.side));
+        return;
+      }
+      // Keep using the original compact anchor and global pointer delta
+      // after expanding so the mascot follows the same held gesture.
+      dockSide = null;
+      queueRefresh();
+    }
+    const base = drag.anchor || drag.frame;
+    const desired = { ...base, x: base.x + x, y: base.y + y };
+    if (drag.type === "chat") {
+      composer.detached = true;
+      positionComposer(desired);
+    } else {
+      movePet(placePet(workAreaFor(desired), desired));
+    }
+  }
   function drag(event, phase, dx, dy) {
     const isChat = trustedComposer(event);
     const window = isChat ? composer.window : trustedPet(event) ? pet : null;
     if (!window || menu) return;
     if (phase === "start") {
+      cancelMoveTween();
+      stopDragPolling();
       progressWindow.hover(false);
       const frame = window.getBounds();
-      dragBounds = { window, frame, type: isChat ? "chat" : dockSide ? "dock" : "pet",
-        ...(dockSide && !isChat ? { side: dockSide, anchor: windowBounds, area: workAreaFor(frame) } : {}) };
+      let startCursor = null;
+      try { startCursor = screen.getCursorScreenPoint(); } catch { startCursor = null; }
+      const nextDrag = {
+        window,
+        frame,
+        type: isChat ? "chat" : dockSide ? "dock" : "pet",
+        startCursor,
+        nativeCursorActive: false,
+        lastX: 0,
+        lastY: 0,
+        pollTimer: null,
+        ...(dockSide && !isChat ? { side: dockSide, anchor: windowBounds, area: workAreaFor(frame) } : {}),
+      };
+      if (startCursor) {
+        nextDrag.pollTimer = setInterval(() => {
+          if (dragBounds !== nextDrag || nextDrag.window.isDestroyed()) {
+            stopDragPolling(nextDrag);
+            return;
+          }
+          let cursor;
+          try { cursor = screen.getCursorScreenPoint(); } catch { return; }
+          const cx = Math.round(cursor.x - startCursor.x);
+          const cy = Math.round(cursor.y - startCursor.y);
+          if (!nextDrag.nativeCursorActive && cx === 0 && cy === 0) return;
+          nextDrag.nativeCursorActive = true;
+          applyDragDelta(nextDrag, cx, cy);
+        }, 12);
+        nextDrag.pollTimer.unref?.();
+      }
+      dragBounds = nextDrag;
       return;
     }
     const drag = dragBounds;
     if (!drag || drag.window !== window) return;
     if (phase === "move" && Number.isFinite(dx) && Number.isFinite(dy) &&
         Math.abs(dx) <= 65536 && Math.abs(dy) <= 65536) {
-      const x = Math.round(dx), y = Math.round(dy);
-      if (drag.type === "dock" && dockSide) {
-        if (petDragDelta(drag.side, x) < PET_DOCK_PULL) {
-          windowBounds = petAtSide(drag.area, { ...drag.anchor, y: drag.anchor.y + y }, drag.side);
-          movePet(petDockFrame(drag.area, windowBounds, drag.side));
+      if (drag.nativeCursorActive && drag.startCursor) {
+        let cursor;
+        try { cursor = screen.getCursorScreenPoint(); } catch { cursor = null; }
+        if (cursor) {
+          applyDragDelta(drag, Math.round(cursor.x - drag.startCursor.x), Math.round(cursor.y - drag.startCursor.y));
           return;
         }
-        // Keep using the original compact anchor and global pointer delta
-        // after expanding so the mascot follows the same held gesture.
-        dockSide = null;
-        queueRefresh();
       }
-      const base = drag.anchor || drag.frame;
-      const desired = { ...base, x: base.x + x, y: base.y + y };
-      if (drag.type === "chat") {
-        composer.detached = true;
-        positionComposer(desired);
-      } else {
-        movePet(placePet(workAreaFor(desired), desired));
-      }
+      applyDragDelta(drag, Math.round(dx), Math.round(dy));
     }
     if (phase === "end" || phase === "cancel") {
+      stopDragPolling(drag);
       dragBounds = null;
       if (drag.type === "chat") return;
       const bounds = window.getBounds();
       if (!dockSide) {
-        if (phase === "end") dockSide = petDockSide(workAreaFor(bounds), bounds);
+        const area = workAreaFor(bounds);
+        const nextDock = phase === "end" ? petDockSide(area, bounds) : null;
+        if (nextDock) {
+          const edgeTarget = petAtSide(area, bounds, nextDock, 0);
+          animatePetTo(edgeTarget, {
+            duration: 135,
+            onComplete: () => {
+              if (!pet || pet.isDestroyed() || dragBounds) return;
+              dockSide = nextDock;
+              applyCompactBounds(edgeTarget);
+              persistPlacement();
+            },
+          });
+          return;
+        }
         applyCompactBounds(bounds);
       }
       persistPlacement();

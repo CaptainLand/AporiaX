@@ -5,8 +5,10 @@ import { appearanceRequest, appearanceStore } from './appearance/runtime.js';
 import { effectiveRoleSettings } from '../shared/professional-roles.js';
 import { controlWorker } from './runtime/worker-controls.js';
 import { loadTaskContinuation } from './runtime/retry-continuation.js';
+import { normalizeImageAttachment } from './runtime/conversation.js';
 import { createProviderKeyReader } from './runtime/provider-key-rotation.js';
 import { atomicWriteFile, serializeStorage } from './storage/atomic-file.js';
+import { sweepDiskRetention } from './storage/disk-retention.js';
 import {
   BrowserWindow,
   Menu,
@@ -100,7 +102,8 @@ function getPersonalChatGPT() {
   });
   return personalChatGPT;
 }
-app.on('before-quit', () => personalChatGPT?.dispose());
+let quitRequested = false;
+app.on('before-quit', () => { quitRequested = true; personalChatGPT?.dispose(); });
 const applicationUrl = isDevelopment ? "http://127.0.0.1:5173/" : pathToFileURL(join(projectRoot, "dist", "index.html")).href;
 configureTrustedIpc({ getWindow: () => mainWindow, expectedUrl: applicationUrl, development: isDevelopment });
 const workbench = registerWorkbench(() => mainWindow);
@@ -497,7 +500,7 @@ async function loadTasks() {
 async function saveTasks(tasks) {
   return Array.isArray(tasks)
     ? getTaskHistoryStore().saveTasks(tasks)
-    : getTaskHistoryStore().saveTasks(tasks?.tasks, { expectedRevision: tasks?.expectedRevision, deletedTaskIds: tasks?.deletedTaskIds });
+    : getTaskHistoryStore().saveIpcSnapshot(tasks?.tasks, { expectedRevision: tasks?.expectedRevision, deletedTaskIds: tasks?.deletedTaskIds });
 }
 
 export async function listDesktopWorkspaces() {
@@ -505,15 +508,16 @@ export async function listDesktopWorkspaces() {
     .map(task => ({ path: task.workspacePath, label: task.workspaceName || "" }));
 }
 
-async function hydrateHarnessMessages(messages) {
+async function hydrateHarnessMessages(messages, options = {}) {
   try {
-    return await getTaskHistoryStore().hydrateMessages(messages);
+    return await getTaskHistoryStore().hydrateMessages(messages, options);
   } catch {
     return Array.isArray(messages) ? messages : [];
   }
 }
 
 function sendHarnessEvent(event, runId, payload) {
+  if (payload.type === "process.output") return;
   if (!event?.sender || event.sender.isDestroyed()) return;
   event.sender.send("harness:event", { runId, ...payload });
 }
@@ -680,6 +684,39 @@ function createMainWindow() {
   mainWindow.once("ready-to-show", () => {
     mainWindow?.show();
   });
+  let windowFlushState = "idle";
+  const closingWindow = mainWindow;
+  closingWindow.on("close", (event) => {
+    if (closingWindow.webContents.isDestroyed() || windowFlushState === "done") return;
+    if (event.defaultPrevented) {
+      closingWindow.webContents.send("tasks:flush-request", "background");
+      return;
+    }
+    event.preventDefault();
+    if (windowFlushState === "flushing") return;
+    windowFlushState = "flushing";
+    const requestId = `close-flush-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const finishClose = () => {
+      if (windowFlushState === "done") return;
+      windowFlushState = "done";
+      clearTimeout(timer);
+      ipcMain.removeListener("tasks:flush-complete", onComplete);
+      if (quitRequested) app.quit();
+      else if (!closingWindow.isDestroyed()) closingWindow.close();
+    };
+    const onComplete = (replyEvent, replyId) => {
+      if (replyId !== requestId) return;
+      if (replyEvent.sender !== closingWindow.webContents) return;
+      finishClose();
+    };
+    const timer = setTimeout(finishClose, 2500);
+    ipcMain.on("tasks:flush-complete", onComplete);
+    try {
+      closingWindow.webContents.send("tasks:flush-request", requestId);
+    } catch {
+      finishClose();
+    }
+  });
   mainWindow.on("closed", () => {
     workbench.hide();
     mainWindow = null;
@@ -710,9 +747,15 @@ async function startHarnessTask(
   if ((strictProvider || request?.providerId || request?.automaticRetry === true) && provider.id !== request?.providerId) {
     throw new Error("The authorized Provider is no longer configured.");
   }
-  const messages = await hydrateHarnessMessages(request?.messages);
   const recoveryContext = await loadTaskContinuation(request,
     id => harnessTaskRuntime.recoveryContext(id));
+  const savedProfile = recoveryContext?.contexts?.[recoveryContext.runId]?.promptProfile ?? 0;
+  const lazyHistoricalImages =
+    provider.models?.find(model => model.id === request?.modelId)?.supportsTools !== false &&
+    !request?.temporaryChat &&
+    !request?.memberRole &&
+    (!recoveryContext || savedProfile >= 3);
+  const messages = await hydrateHarnessMessages(request?.messages, { lazyHistoricalImages });
 
   startupSignal?.throwIfAborted();
   return harnessTaskRuntime.start({
@@ -768,6 +811,11 @@ async function startHarnessTask(
           onEvent: emit,
           requestApproval,
           clarification,
+          hydrateHistory: lazyHistoricalImages ? hydrateHarnessMessages : null,
+          resolveHistoryImage: async (attachment) => {
+            const hydrated = await getTaskHistoryStore().hydrateAttachment(attachment);
+            return hydrated?.hydrateError ? null : normalizeImageAttachment(hydrated);
+          },
           onNativeVisionRejected: ({ providerId, modelId }) =>
             disableProviderNativeVision(providerId, modelId),
         });
@@ -1058,10 +1106,27 @@ handleTrustedIpc(ipcMain, "harness:clear-api-key", async (event) => {
 handleTrustedIpc(ipcMain, "harness:run", async (event, request) => {
   assertTrustedSender(event);
   const runId = typeof request?.runId === "string" ? request.runId : "";
+  let timer, pending, lastSent = 0;
+  const flush = () => {
+    clearTimeout(timer);
+    timer = null;
+    if (!pending) return;
+    lastSent = Date.now();
+    const value = pending;
+    pending = null;
+    sendHarnessEvent(event, runId, value);
+  };
   return startHarnessTask(request, {
     clientId: String(event.sender.id),
-    onEvent: (payload) => sendHarnessEvent(event, runId, payload),
-  });
+    onEvent: payload => {
+      if (payload.type !== "witness.updated") return sendHarnessEvent(event, runId, payload);
+      if (payload.elapsedOnly) return;
+      pending = payload;
+      const delay = 250 - (Date.now() - lastSent);
+      if (delay <= 0 || /^(turn|control|approval|clarification)\./.test(payload.reason)) flush();
+      else timer ||= setTimeout(flush, delay);
+    },
+  }).finally(flush);
 });
 
 handleTrustedIpc(ipcMain, "harness:interrupt", async (event, runId, selectedModel) => {
@@ -1150,9 +1215,37 @@ app.whenReady().then(() => {
   app.once('will-quit', disposeMemberEnvironment);
   const startupMaintenance = setTimeout(() => {
     if (!hasSingleInstanceLock || harnessTaskRuntime.hasActiveRuns() || allExternalRuns().length > 0) return;
-    void maintainRunJournalStore(app.getPath("userData"), {
-      canRebuild: () => !harnessTaskRuntime.hasActiveRuns() && allExternalRuns().length === 0,
-    }).catch(() => {});
+    const userData = app.getPath("userData");
+    const idleGuard = () => !harnessTaskRuntime.hasActiveRuns() && !memberExecutor.runtime.hasActiveRuns() && allExternalRuns().length === 0;
+    void (async () => {
+      // Sweep outer sandboxes, recovery dirs, orphan blobs and screenshots FIRST so low-disk users
+      // reclaim headroom before SQLite copy-rebuild checks free space and avoid read/swap lock races.
+      await sweepDiskRetention({ userData, idleGuard }).catch(error => console.warn("Disk retention failed", error?.code || error?.name));
+      if (!idleGuard()) return;
+      const mainResult = await maintainRunJournalStore(userData, {
+        canMaintain: idleGuard,
+        canRebuild: idleGuard,
+      }).catch(error => {
+        console.warn("Journal maintenance failed", error?.code || error?.name);
+        return null;
+      });
+      if (mainResult?.rebuild?.reason === "insufficient-disk-space" && mainWindow && !mainWindow.isDestroyed()) {
+        const { beforeBytes = 0, requiredBytes = 0, availableBytes = 0 } = mainResult.rebuild;
+        try {
+          mainWindow.webContents.send("desktop:storage-notice", {
+            kind: "sqlite-rebuild-low-disk",
+            beforeBytes,
+            requiredBytes,
+            availableBytes,
+          });
+        } catch {}
+      }
+      if (!idleGuard()) return;
+      await maintainRunJournalStore(join(userData, "team-member-runtime"), {
+        canMaintain: idleGuard,
+        canRebuild: idleGuard,
+      }).catch(error => console.warn("Team journal maintenance failed", error?.code || error?.name));
+    })();
   }, 3_000);
   startupMaintenance.unref?.();
   app.once("will-quit", () => clearTimeout(startupMaintenance));

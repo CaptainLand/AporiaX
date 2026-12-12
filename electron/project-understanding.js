@@ -161,12 +161,35 @@ function relevanceScore(fact, queryTokens) {
   return overlap * 10 + (fact.confidence || 0) * 2 + Math.log2((fact.occurrences || 1) + 1);
 }
 
+// Keep the existing on-disk format for the newest ten revisions. Intern
+// repeated facts in older revisions rather than discarding rollback data.
+export function encodeUnderstanding(data) {
+  const pool = [], ids = new Map();
+  const revisions = data.revisions.map((revision, i) => {
+    if (i >= data.revisions.length - 10 || !Array.isArray(revision.snapshot)) return revision;
+    const { snapshot, ...meta } = revision;
+    return { ...meta, snapshotIds: snapshot.map(fact => {
+      const key = JSON.stringify(fact);
+      if (!ids.has(key)) { ids.set(key, pool.length); pool.push(fact); }
+      return ids.get(key);
+    }) };
+  });
+  return JSON.stringify({ ...data, revisions, factPool: pool });
+}
+
 function normalizeLoadedData(parsed, workspaceRoot) {
   const facts = Array.isArray(parsed?.facts)
     ? parsed.facts.slice(-MAX_FACTS)
     : [];
   const revisions = Array.isArray(parsed?.revisions)
-    ? parsed.revisions.slice(-MAX_REVISIONS)
+    ? parsed.revisions.slice(-MAX_REVISIONS).map(revision => {
+        if (!Array.isArray(revision.snapshotIds)) return revision;
+        const { snapshotIds, ...meta } = revision;
+        return { ...meta, snapshot: snapshotIds.map(id => {
+          if (!Number.isSafeInteger(id) || !parsed.factPool?.[id]) throw Error("Invalid project fact reference");
+          return parsed.factPool[id];
+        }) };
+      })
     : [];
   return {
     version: STORE_VERSION,
@@ -239,7 +262,7 @@ export async function createProjectUnderstandingStore({
     await mkdir(dirname(filePath), { recursive: true });
     const temporary = `${filePath}.${randomUUID()}.tmp`;
     try {
-      await writeFile(temporary, JSON.stringify(data, null, 2), "utf8");
+      await writeFile(temporary, encodeUnderstanding(data), "utf8");
       await rename(temporary, filePath);
     } finally {
       await unlink(temporary).catch((error) => { if (error.code !== "ENOENT") throw error; });

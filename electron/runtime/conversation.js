@@ -17,7 +17,7 @@ export function isStandaloneSocialTurn(message) {
   );
 }
 
-function coherentConversationMessages(messages) {
+function coherentConversationMessages(messages, { keepPendingSteering = false } = {}) {
   const latestUserIndex = messages.findLastIndex(
     (message) =>
       message?.role === "user" &&
@@ -47,7 +47,7 @@ function coherentConversationMessages(messages) {
     if (index === latestUserIndex) return true;
     // Steering is consumed by the active run. Re-injecting it as a later
     // standalone user turn makes a future run repeat work that already ran.
-    if (message.steeringStatus || message.queued) return false;
+    if (message.steeringStatus || message.queued) return keepPendingSteering && message.steeringStatus === "pending";
     const state = message.id
       ? assistantStateBySource.get(String(message.id))
       : null;
@@ -109,11 +109,13 @@ export function sanitizeConversation(
     supportsImages = false,
     keepSocialHistory = false,
     maxFileReadChars = MAX_FILE_READ_CHARS,
+    deferHistoricalImages = false,
+    strictAllImages = false,
   } = {},
 ) {
   if (!Array.isArray(messages)) return [];
 
-  let coherent = coherentConversationMessages(messages);
+  let coherent = coherentConversationMessages(messages, { keepPendingSteering: strictAllImages });
   const latestUser = coherent.findLast(
     (message) => message?.role === "user",
   );
@@ -121,16 +123,20 @@ export function sanitizeConversation(
   // history here encourages some models to resume the most salient old task.
   if (!keepSocialHistory && isStandaloneSocialTurn(latestUser)) coherent = [latestUser];
 
-  return coherent
-    .filter(
+  const filtered = coherent.filter(
       (message) =>
         ["user", "assistant"].includes(message?.role) &&
         typeof message?.content === "string" &&
         !message?.error &&
         !["failed", "interrupted", "running"].includes(message?.status) &&
         (message.content.trim() || message.attachments?.length),
-    )
-    .map((message) => {
+    );
+  const latestFilteredUserIndex = filtered.findLastIndex(
+    (message) => message?.role === "user" && !isAnchorRestoreNotice(message),
+  );
+
+  return filtered
+    .map((message, filteredIndex) => {
       // Normalization is lossless for conversation text. Only the model-aware
       // context controller may compact it, or explicitly reject an oversized
       // protected request. Never drop the tail of a human instruction here.
@@ -140,9 +146,13 @@ export function sanitizeConversation(
       const references = String(message.aporiaWorkspaceContext || "");
       if (references && text.endsWith("\n\n" + references)) text = text.slice(0, -(references.length + 2));
       if (message.role === 'assistant' && typeof message.deliveryDetails === 'string' && message.deliveryDetails.trim()) {
-        text += '\n\n[Supporting details from this assistant reply]\n' + message.deliveryDetails.trim();
+        const details = message.deliveryDetails.trim();
+        text += '\n\n[Supporting details from this assistant reply]\n' + details.slice(0, 3000) +
+          (details.length > 3000 ? '\n[More details in original reply.]' : '');
       }
       const provenance = {
+        ...(message.role === 'assistant' && typeof message.deliveryDetails === 'string' && message.deliveryDetails.trim().length > 3000
+          ? { aporiaDeliveryTail: message.deliveryDetails.trim().slice(3000) } : {}),
         ...(guidance ? { aporiaSkillContext: guidance } : {}),
         ...(references ? { aporiaWorkspaceContext: references } : {}),
         ...(["human", "harness", "retrieval", "delegation"].includes(message.aporiaSource) ? { aporiaSource: message.aporiaSource } : {}),
@@ -173,6 +183,10 @@ export function sanitizeConversation(
         (documents.length > MAX_DOCUMENT_CONTEXT_CHARS || documentAttachments.length > 6
           ? "\n[附件上下文超出上限，部分内容未注入；请按文件路径读取原文。]" : "");
       const combinedText = [text, documentText].filter(Boolean).join("\n\n");
+      const isCurrentOrPending =
+        strictAllImages ||
+        filteredIndex === latestFilteredUserIndex ||
+        message.steeringStatus === "pending";
       const imageAttachments = message.attachments.filter(
         (attachment) =>
           attachment?.kind === "image" ||
@@ -192,24 +206,77 @@ export function sanitizeConversation(
             : attachmentNotice,
         };
       }
-      const imageParts = imageAttachments
-        .map(normalizeImageAttachment)
-        .filter(Boolean);
-      if (imageParts.length !== imageAttachments.length) {
-        throw new Error("图片附件无法完整读取或超过单张大小限制，请移除后重新添加。");
+      if (isCurrentOrPending) {
+        const imageParts = imageAttachments
+          .map((attachment) => (attachment?.hydrateError ? null : normalizeImageAttachment(attachment)))
+          .filter(Boolean);
+        if (imageParts.length !== imageAttachments.length) {
+          throw new Error("图片附件无法完整读取或超过单张大小限制，请移除后重新添加。");
+        }
+        if (!imageParts.length) {
+          return { role: message.role, content: combinedText, ...provenance };
+        }
+        return {
+          role: message.role,
+          ...provenance,
+          content: [
+            {
+              type: "text",
+              text: combinedText || "请检查所附图片。",
+            },
+            ...imageParts,
+          ],
+        };
       }
-      if (!imageParts.length) {
-        return { role: message.role, content: combinedText, ...provenance };
+      // Historical user message: isolate per-image faults and preserve exact 0-based
+      // slot indices so a bad historical image never blocks new text or shifts later indices.
+      const historySlots = [];
+      const inlineImageParts = [];
+      const missingNotices = [];
+      imageAttachments.forEach((attachment, slotIndex) => {
+        if (deferHistoricalImages && attachment?.hash && !attachment.dataUrl && !attachment.hydrateError) {
+          historySlots.push({
+            status: "lazy",
+            hash: String(attachment.hash),
+            type: String(attachment.type || ""),
+            name: String(attachment.name || ""),
+          });
+          return;
+        }
+        const normalized = attachment?.hydrateError ? null : normalizeImageAttachment(attachment);
+        if (normalized) {
+          historySlots.push({ status: "ready", part: normalized, name: String(attachment?.name || "") });
+          if (!deferHistoricalImages) inlineImageParts.push(normalized);
+        } else {
+          const label = attachment?.name ? ` (${String(attachment.name).slice(0, 120)})` : "";
+          historySlots.push({
+            status: "unavailable",
+            name: String(attachment?.name || ""),
+            reason: attachment?.hydrateError ? "missing" : "invalid_or_oversized",
+          });
+          missingNotices.push(`[历史图片 #${slotIndex + 1}${label} 无法读取或超过大小限制，已省略；后续图片序号不变。]`);
+        }
+      });
+      const textWithNotes = [combinedText, ...missingNotices].filter(Boolean).join("\n");
+      const historyMeta = { aporiaHistoryImages: historySlots };
+      if (!inlineImageParts.length) {
+        return {
+          role: message.role,
+          ...provenance,
+          ...historyMeta,
+          content: textWithNotes || "[历史消息包含图片附件。]",
+        };
       }
       return {
         role: message.role,
         ...provenance,
+        ...historyMeta,
         content: [
           {
             type: "text",
-            text: combinedText || "请检查所附图片。",
+            text: textWithNotes || "请检查所附图片。",
           },
-          ...imageParts,
+          ...inlineImageParts,
         ],
       };
     }).flatMap(({ aporiaSkillContext, aporiaWorkspaceContext, ...message }) => [message,

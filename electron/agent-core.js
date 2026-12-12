@@ -282,7 +282,7 @@ export function createEventEmitter(onEvent, options = {}) {
   const bus = createHarnessEventBus({
     onEvent,
     now: options.now,
-    maxHistory: options.maxHistory ?? 1_000,
+    maxHistory: options.maxHistory ?? 256,
   });
   const emit = (event) => {
     if (event?.type === "turn.started") {

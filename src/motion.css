@@ -1,0 +1,386 @@
+/* AporiaX Unified Motion System
+ * Pure GPU-composited transitions (opacity / transform) tuned for 60fps desktop feel.
+ * Never applies transform to scroll-anchored dialogue containers so fixed overlays
+ * and viewport scroll restoration remain exact.
+ */
+
+:root {
+  --ax-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ax-ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ax-ease-spring: cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+
+/* --- Keyframes --- */
+@keyframes ax-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ax-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+
+@keyframes ax-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.972);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ax-modal-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(7px) scale(0.976);
+  }
+}
+
+@keyframes ax-section-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ax-slide-from-left {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ax-slide-from-right {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ax-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ax-card-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* --- Backdrops & Modals (Settings, New Task, Rename, Delete, Control, Diff, etc.) --- */
+.modal-backdrop,
+.control-backdrop {
+  animation: ax-fade-in 160ms var(--ax-ease-out) both;
+}
+
+/* Soften full-viewport blur radius from 8px to 4px to avoid GPU readback jank on Windows
+ * while keeping crisp depth separation over live streaming content. */
+.application-settings-backdrop,
+.control-backdrop {
+  backdrop-filter: blur(4px);
+}
+
+.modal-backdrop[data-closing="true"],
+.control-backdrop[data-closing="true"] {
+  pointer-events: none;
+  animation: ax-fade-out 135ms var(--ax-ease-in) both;
+}
+
+.application-settings-modal,
+.new-task-modal,
+.rename-task-modal,
+.delete-task-modal,
+.external-control-panel,
+.diff-modal,
+.approve-all-warning-modal,
+.role-change-approval-modal,
+.git-conflict-dialog,
+.git-setup-dialog,
+.ocr-dialog {
+  animation: ax-modal-in 210ms var(--ax-ease-out) both;
+  will-change: transform, opacity;
+}
+
+.modal-backdrop[data-closing="true"] > *,
+.control-backdrop[data-closing="true"] > * {
+  pointer-events: none;
+  animation: ax-modal-out 135ms var(--ax-ease-in) both;
+}
+
+/* Settings section transition stage */
+.settings-section-stage {
+  min-width: 0;
+  animation: ax-section-in 175ms var(--ax-ease-out) both;
+}
+
+.application-settings-content.models-section > .settings-section-stage {
+  height: 100%;
+  min-height: 0;
+}
+
+/* --- Sidebars & Drawers --- */
+.sidebar {
+  animation: ax-slide-from-left 190ms var(--ax-ease-out) both;
+  transition:
+    margin-inline-start 185ms var(--ax-ease-out),
+    opacity 150ms ease;
+}
+
+.sidebar[data-collapsed="true"] {
+  margin-inline-start: -276px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar-search {
+  animation: ax-section-in 150ms var(--ax-ease-out) both;
+}
+
+.sidebar-project-tasks {
+  animation: ax-fade-in 140ms var(--ax-ease-out) both;
+}
+
+.sidebar-project-toggle > svg {
+  transition: transform 160ms var(--ax-ease-out);
+}
+
+.settings-panel,
+.workbench-shell {
+  animation: ax-slide-from-right 190ms var(--ax-ease-out) both;
+}
+
+/* --- Workbench Tab & Empty Card Micro-Motions --- */
+.workbench-body > * {
+  animation: ax-fade-in 150ms var(--ax-ease-out) both;
+}
+
+.workbench-empty-card {
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms var(--ax-ease-out),
+    box-shadow 150ms ease;
+}
+
+.workbench-empty-card:hover {
+  transform: translateY(-1.5px);
+}
+
+.workbench-empty-card:active {
+  transform: translateY(0) scale(0.98);
+}
+
+.workbench-tab,
+.workbench-tabs button {
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease,
+    transform 120ms var(--ax-ease-out);
+}
+
+/* --- Conversation Turns, Collapsible Details & Notices --- */
+.clarification-card,
+.stopped-run-notice,
+.approval-card,
+.edited-files-card,
+.anchor-restore-notice,
+.app-update-toast,
+.task-completion-toast {
+  animation: ax-card-rise 190ms var(--ax-ease-out) both;
+}
+
+.conversation details[open] > :not(summary),
+.settings-panel details[open] > :not(summary),
+.application-settings-content details[open] > :not(summary),
+.external-control-panel details[open] > :not(summary) {
+  animation: ax-section-in 160ms var(--ax-ease-out) both;
+}
+
+.conversation .user-message:not([data-defer-offscreen]),
+.conversation .assistant-message:not([data-defer-offscreen]) {
+  animation: ax-fade-in 160ms var(--ax-ease-out) both;
+}
+
+/* --- Main View Tab Switching --- */
+/* Dialogue uses opacity-only so scroll anchor coordinates and fixed popovers are untouched. */
+.thread-view-panel.dialogue-panel.active {
+  animation: ax-fade-in 150ms var(--ax-ease-out) both;
+}
+
+.thread-view-panel.route-panel.active,
+.thread-view-panel.workspace-panel.active,
+.thread-view-panel.understanding-panel.active,
+.thread-view-panel.office-panel.active {
+  animation: ax-section-in 180ms var(--ax-ease-out) both;
+}
+
+/* --- Menus, Popovers & Context Lists --- */
+.sidebar-task-context-menu,
+.task-more-menu,
+.thread-view-context-menu,
+.model-menu,
+.account-avatar-choices,
+.ra-run-menu,
+.side-chat-more-menu {
+  transform-origin: top center;
+  animation: ax-popover-in 145ms var(--ax-ease-out) both;
+}
+
+.ax-welcome {
+  animation: ax-fade-in 220ms var(--ax-ease-out) both;
+}
+
+/* --- Tactile Button & Control Micro-Interactions --- */
+.icon-button,
+.new-task-button,
+.task-item,
+.thread-header-button,
+.thread-view-tabs button,
+.application-settings-nav button,
+.segmented-control button,
+.appearance-options button,
+.auto-retry-counts button,
+.control-tabs > button:not(.icon-button),
+.preference-action,
+.settings-link,
+.sidebar-project-toggle,
+.sidebar-project-add {
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    transform 120ms var(--ax-ease-out),
+    box-shadow 150ms ease;
+}
+
+.icon-button:active:not(:disabled),
+.new-task-button:active:not(:disabled),
+.thread-header-button:active:not(:disabled),
+.application-settings-nav button:active:not(:disabled),
+.segmented-control button:active:not(:disabled),
+.appearance-options button:active:not(:disabled),
+.auto-retry-counts button:active:not(:disabled),
+.preference-action:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.switch {
+  transition: background-color 180ms var(--ax-ease-out), border-color 180ms ease;
+}
+
+.switch span {
+  transition: transform 190ms var(--ax-ease-spring), background-color 160ms ease;
+}
+
+.preference-card {
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+/* --- Reduced Motion --- */
+@media (prefers-reduced-motion: reduce) {
+  .modal-backdrop,
+  .control-backdrop,
+  .modal-backdrop[data-closing="true"],
+  .control-backdrop[data-closing="true"],
+  .modal-backdrop[data-closing="true"] > *,
+  .control-backdrop[data-closing="true"] > *,
+  .application-settings-modal,
+  .new-task-modal,
+  .rename-task-modal,
+  .delete-task-modal,
+  .external-control-panel,
+  .diff-modal,
+  .approve-all-warning-modal,
+  .role-change-approval-modal,
+  .git-conflict-dialog,
+  .git-setup-dialog,
+  .ocr-dialog,
+  .settings-section-stage,
+  .sidebar,
+  .sidebar-search,
+  .sidebar-project-tasks,
+  .settings-panel,
+  .workbench-shell,
+  .workbench-body > *,
+  .thread-view-panel.active,
+  .sidebar-task-context-menu,
+  .task-more-menu,
+  .thread-view-context-menu,
+  .model-menu,
+  .account-avatar-choices,
+  .ra-run-menu,
+  .side-chat-more-menu,
+  .clarification-card,
+  .stopped-run-notice,
+  .approval-card,
+  .edited-files-card,
+  .anchor-restore-notice,
+  .app-update-toast,
+  .task-completion-toast,
+  .conversation details[open] > :not(summary),
+  .settings-panel details[open] > :not(summary),
+  .application-settings-content details[open] > :not(summary),
+  .external-control-panel details[open] > :not(summary),
+  .conversation .user-message:not([data-defer-offscreen]),
+  .conversation .assistant-message:not([data-defer-offscreen]),
+  .ax-welcome {
+    animation: none !important;
+  }
+
+  .sidebar,
+  .workbench-empty-card,
+  .workbench-tab,
+  .workbench-tabs button,
+  .icon-button,
+  .new-task-button,
+  .task-item,
+  .thread-header-button,
+  .thread-view-tabs button,
+  .application-settings-nav button,
+  .segmented-control button,
+  .appearance-options button,
+  .auto-retry-counts button,
+  .control-tabs > button:not(.icon-button),
+  .preference-action,
+  .settings-link,
+  .sidebar-project-toggle,
+  .sidebar-project-add,
+  .sidebar-project-toggle > svg,
+  .switch,
+  .switch span,
+  .preference-card {
+    transition: none !important;
+  }
+}

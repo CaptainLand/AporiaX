@@ -101,8 +101,15 @@ contextBridge.exposeInMainWorld("desktop", {
       return rememberTaskExecutionModes(snapshot.tasks);
     },
     diagnostics: () => ipcRenderer.invoke("tasks:diagnostics"),
+    onStorageNotice: (listener) => {
+      const handler = (_event, payload) => listener(payload);
+      ipcRenderer.on("desktop:storage-notice", handler);
+      return () => {
+        ipcRenderer.removeListener("desktop:storage-notice", handler);
+      };
+    },
     patch: ({ tasks, deletedTaskIds }) => {
-      const snapshot = structuredClone({ tasks, deletedTaskIds });
+      const snapshot = { tasks, deletedTaskIds }; // contextBridge already passed a copy
       const operation = taskSaveTail.catch(() => {}).then(async () => {
         if (historyReadOnly || taskRevision === undefined) throw new Error("TASK_STORE_RECOVERY_REQUIRED: load history successfully before saving.");
         const result = await ipcRenderer.invoke("tasks:save", { ...snapshot, expectedRevision: taskRevision });
@@ -121,7 +128,7 @@ contextBridge.exposeInMainWorld("desktop", {
     },
     save: (tasks) => {
       rememberTaskExecutionModes(tasks);
-      const snapshot = structuredClone(tasks);
+      const snapshot = tasks;
       const operation = taskSaveTail.catch(() => {}).then(async () => {
         if (historyReadOnly || taskRevision === undefined) throw new Error("TASK_STORE_RECOVERY_REQUIRED: load history successfully before saving.");
         const ids = new Set(snapshot.map((task) => task.id));
@@ -134,6 +141,19 @@ contextBridge.exposeInMainWorld("desktop", {
       });
       taskSaveTail = operation;
       return operation;
+    },
+    onFlushRequest: (listener) => {
+      if (typeof listener !== "function") return () => {};
+      const handler = (_event, requestId) => {
+        void Promise.resolve()
+          .then(() => listener())
+          .catch(() => {})
+          .finally(() => {
+            ipcRenderer.send("tasks:flush-complete", requestId);
+          });
+      };
+      ipcRenderer.on("tasks:flush-request", handler);
+      return () => ipcRenderer.removeListener("tasks:flush-request", handler);
     },
   },
   workspace: {

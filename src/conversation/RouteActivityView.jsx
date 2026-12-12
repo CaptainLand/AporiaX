@@ -87,10 +87,15 @@ function RecordDetails({ record, now, canOpenFile, onOpenFile, openError, id }) 
   </div>;
 }
 
-export function RouteActivityView({ task, isRunning, approval, approvalResponding, onRespondApproval, onRevert, onSaveChanges, onNotice, onDialogChange, onContinueAgent }) {
+export function RouteActivityView({ task, isVisible = true, isRunning, approval, approvalResponding, onRespondApproval, onRevert, onSaveChanges, onNotice, onDialogChange, onContinueAgent }) {
   const { tr, language } = useI18n();
   const workbench = useWorkbenchContext();
-  const runs = useMemo(() => collectTaskRouteRuns(task), [task]);
+  const visibleTaskRef = useRef(task);
+  if (isVisible || visibleTaskRef.current?.id !== task?.id) {
+    visibleTaskRef.current = task;
+  }
+  const activeTask = visibleTaskRef.current;
+  const runs = useMemo(() => collectTaskRouteRuns(activeTask), [activeTask]);
   // null explicitly means follow the newest run. Picking history pins that run
   // even when another round starts; heartbeats never override user selection.
   const [pinnedRunId, setPinnedRunId] = useState(null);
@@ -153,10 +158,11 @@ export function RouteActivityView({ task, isRunning, approval, approvalRespondin
     return () => { if (dialogOpen) onDialogChange?.(false); };
   }, [dialogOpen, onDialogChange]);
   useEffect(() => {
-    if ((!active.length && !live) || state === 'paused') return;
+    if (!isVisible || (!active.length && !live) || state === 'paused') return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [active.length, live, state]);
+  }, [isVisible, active.length, live, state]);
   useEffect(() => {
     if (!runMenuOpen) return;
     const close = (event) => { if (!runMenuRef.current?.contains(event.target)) setRunMenuOpen(false); };

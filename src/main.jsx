@@ -15,6 +15,9 @@ import { taskExecutionMode } from "./state/execution-mode.js";
 import { reasoningState } from './models/reasoning-state.js';
 import { providerModelsById, buildProviderModels } from "./state/provider-models.js";
 import { taskModelChanged } from "../shared/task-model-selection.js";
+import { adoptPendingSteering, queueUnconsumedGuidance } from "./state/steering-messages.js";
+import { formatRecoverableNotice, mergeRecoverableRunsWithSummary } from "./state/recoverable-runs.js";
+import { projectMessagesForHarnessIpc } from "./state/harness-ipc-messages.js";
 import { ModelVisionSettings } from "./settings/ModelVisionSettings.jsx";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
@@ -122,6 +125,7 @@ import { ModelSetupActions } from "./models/ModelSetupActions.jsx";
 import { TutorialLink } from "./help/TutorialLink.jsx";
 import { IconButton, Switch } from "./components/Controls.jsx";
 import {
+  resolveDesktopPetModel,
   getAvailableModels,
   getDefaultTaskConfig,
   getModel,
@@ -152,6 +156,7 @@ import "./styles.css";
 import "./settings/provider-workbench.css";
 import "./settings/general-workbench.css";
 import "./settings/settings-finishing.css";
+import "./motion.css";
 
 const AgentOffice = React.lazy(() => import('./office/AgentOffice.jsx'));
 
@@ -226,8 +231,8 @@ function mergeRecoverableRuns(tasks, records, tr) {
       if (existingIndex >= 0) {
         messages[existingIndex] = {
           ...messages[existingIndex],
-          status: "interrupted",
-          error: false,
+          status: ["failed", "partial", "blocked", "needs_input"].includes(record.status) ? record.status : "interrupted",
+          error: record.status === "failed" || Boolean(messages[existingIndex].error),
           content: messages[existingIndex].content || recoveryContent,
           prompt: messages[existingIndex].prompt || record.prompt,
           sourceUserId:
@@ -240,8 +245,8 @@ function mergeRecoverableRuns(tasks, records, tr) {
       messages.push({
         id: record.assistantId,
         role: "assistant",
-        status: "interrupted",
-        error: false,
+        status: ["failed", "partial", "blocked", "needs_input"].includes(record.status) ? record.status : "interrupted",
+        error: record.status === "failed",
         content: recoveryContent,
         prompt: record.prompt || "",
         sourceUserId: record.sourceUserId || "",
@@ -446,6 +451,53 @@ function AppTitlebar({ onOpenSettings, onOpenControl }) {
   );
 }
 
+// Stable handlers still dispatch to the latest render (no stale task closures).
+function memoPanel(Panel) {
+  const Memo = React.memo(Panel);
+  return function StablePanel(props) {
+    const latest = useRef(props);
+    const callbacks = useRef({});
+    latest.current = props;
+    const values = { ...props };
+    for (const [key,value] of Object.entries(props)) if (typeof value === "function")
+      values[key] = callbacks.current[key] ||= (...args) => latest.current[key]?.(...args);
+    return <Memo {...values} />;
+  };
+}
+function useAnimatedClose(onClose, duration = 135) {
+  const [closing, setClosing] = useState(false);
+  const timerRef = useRef(0);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => () => {
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+  }, []);
+  const requestClose = () => {
+    if (closing) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      closeRef.current?.();
+      return;
+    }
+    setClosing(true);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = 0;
+      closeRef.current?.();
+    }, duration);
+  };
+  return [closing, requestClose];
+}
+const StableSidebar = memoPanel(Sidebar);
+const StableComposer = memoPanel(Composer);
+
+function useTaskMetadata(task) {
+  const ref = useRef();
+  const { messages, ...metadata } = task;
+  const previous = ref.current;
+  if (!previous || Object.keys(metadata).length !== Object.keys(previous).length ||
+      Object.keys(metadata).some(k => metadata[k] !== previous[k])) ref.current = metadata;
+  return ref.current;
+}
+
 function Sidebar({
   tasks,
   activeTaskId,
@@ -459,6 +511,7 @@ function Sidebar({
   searchOpen,
   onToggleSearch,
   onOpenAccountSettings,
+  collapsed = false,
 }) {
   const { tr } = useI18n();
   const [query, setQuery] = useState("");
@@ -541,7 +594,7 @@ function Sidebar({
   };
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" data-collapsed={collapsed ? "true" : undefined} aria-hidden={collapsed || undefined}>
       <div className="sidebar-top">
         <div className="sidebar-heading">
           <span>{tr("项目", "Projects")}</span>
@@ -793,14 +846,15 @@ function NewTaskModal({
   useEffect(() => { setKnowledge({ knowledgeEnabled: false, knowledgeProjectId: "" }); }, [workspacePath]);
   const titleRef = useRef(null);
   const hasModels = getAvailableModels(providers).length > 0;
+  const [closing, requestClose] = useAnimatedClose(onClose);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape" && !approvalWarning && !event.defaultPrevented) onClose();
+      if (event.key === "Escape" && !approvalWarning && !event.defaultPrevented) requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, approvalWarning]);
+  }, [onClose, approvalWarning, closing]);
 
   const selectWorkspace = async () => {
     setSelectingFolder(true);
@@ -861,15 +915,16 @@ function NewTaskModal({
   return (
     <div
       className="modal-backdrop"
+      data-closing={closing ? "true" : undefined}
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <form className="new-task-modal" onSubmit={submit}>
         <div className="modal-header">
           <h2>{tr("新建任务", "New task")}</h2>
-          <IconButton label={tr("关闭", "Close")} type="button" onClick={onClose}>
+          <IconButton label={tr("关闭", "Close")} type="button" onClick={requestClose}>
             <X size={18} />
           </IconButton>
         </div>
@@ -966,7 +1021,7 @@ function NewTaskModal({
         </div>
 
         <div className="modal-footer">
-          <button className="secondary-button" type="button" onClick={onClose}>
+          <button className="secondary-button" type="button" onClick={requestClose}>
             {tr("取消", "Cancel")}
           </button>
           <button
@@ -1012,16 +1067,20 @@ function RenameTaskModal({ task, onClose, onRename }) {
   const { tr } = useI18n();
   const [title, setTitle] = useState(task.title || "");
   const inputRef = useRef(null);
+  const [closing, requestClose] = useAnimatedClose(onClose);
 
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
+  }, []);
+
+  useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, closing]);
 
   const submit = (event) => {
     event.preventDefault();
@@ -1031,14 +1090,21 @@ function RenameTaskModal({ task, onClose, onRename }) {
   };
 
   return (
-    <div className="modal-backdrop">
+    <div
+      className="modal-backdrop"
+      data-closing={closing ? "true" : undefined}
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) requestClose();
+      }}
+    >
       <form className="rename-task-modal" onSubmit={submit}>
         <div className="modal-header">
           <div>
             <h2>{tr("重命名任务", "Rename task")}</h2>
             <p>{tr("任务记录和工作目录不会发生变化。", "Task history and workspace will not change.")}</p>
           </div>
-          <IconButton label={tr("关闭", "Close")} type="button" onClick={onClose}>
+          <IconButton label={tr("关闭", "Close")} type="button" onClick={requestClose}>
             <X size={18} />
           </IconButton>
         </div>
@@ -1056,7 +1122,7 @@ function RenameTaskModal({ task, onClose, onRename }) {
           />
         </div>
         <div className="modal-footer">
-          <button className="secondary-button" type="button" onClick={onClose}>
+          <button className="secondary-button" type="button" onClick={requestClose}>
             {tr("取消", "Cancel")}
           </button>
           <button className="primary-button" type="submit" disabled={!title.trim()}>
@@ -1070,21 +1136,23 @@ function RenameTaskModal({ task, onClose, onRename }) {
 
 function DeleteTaskModal({ task, onClose, onDelete }) {
   const { tr } = useI18n();
+  const [closing, requestClose] = useAnimatedClose(onClose);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, closing]);
 
   return (
     <div
       className="modal-backdrop delete-task-backdrop"
+      data-closing={closing ? "true" : undefined}
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <section
@@ -1111,7 +1179,7 @@ function DeleteTaskModal({ task, onClose, onDelete }) {
           )}
         </p>
         <div className="delete-task-actions">
-          <button className="secondary-button" type="button" onClick={onClose}>
+          <button className="secondary-button" type="button" onClick={requestClose}>
             {tr("取消", "Cancel")}
           </button>
           <button className="delete-task-confirm" type="button" onClick={onDelete}>
@@ -1450,6 +1518,7 @@ function TaskWorkspace({
   const viewEnabled = view => isCreativePluginEnabled(creativePlugins, view);
   const restoreForTask = restoredSession?.taskId === task.id && viewEnabled(restoredSession.view);
   const workbench = useWorkbench(task, creativePlugins);
+  const composerTask = useTaskMetadata(task);
   const [viewState, setViewState] = useState(() => {
     const view = restoreForTask ? restoredSession.view : "dialogue";
     return { taskId: task.id, view, visited: new Set([view]) };
@@ -1839,11 +1908,19 @@ function TaskWorkspace({
     ),
   };
 
-  return (
-    <WorkbenchContext.Provider value={{ ...workbench, addFileToChat: path => {
+  const benchRef = useRef(workbench);
+  benchRef.current = workbench;
+  const linkActions = useMemo(() => ({
+    task: { id: task.id },
+    openHref: (...args) => benchRef.current.openHref(...args),
+    openFile: (...args) => benchRef.current.openFile(...args),
+    addFileToChat: path => {
       setActiveView('dialogue');
       setQuoteRequest({ taskId: task.id, kind: 'file', path });
-    } }}>
+    },
+  }), [task.id]);
+  return (
+    <WorkbenchContext.Provider value={linkActions}>
     <div className={`task-workspace${workbench.layout.open ? " workbench-open" : ""}`}>
       <section className="thread">
         <header className="thread-header">
@@ -2129,6 +2206,7 @@ function TaskWorkspace({
             aria-hidden={activeView !== "route"}
           >
             <RouteView
+              isVisible={activeView === "route"}
               onContinueAgent={(content) => onSend(content, [], { taskId: task.id })}
               onDialogChange={setRouteDialogOpen}
               key={task.id}
@@ -2208,10 +2286,10 @@ function TaskWorkspace({
           <span role="status">{tr("等待自动续跑（{attempt}/{limit}）", "Waiting to resume automatically ({attempt}/{limit})", pendingAutomaticRetry)}</span>
           <button type="button" onClick={onCancelAutomaticRetry}>{tr("取消自动重试", "Cancel auto-retry")}</button>
         </div>}
-        <Composer
+        <StableComposer
           quoteRequest={quoteRequest}
           collapsed={["understanding", "office"].includes(activeView)}
-          task={task}
+          task={composerTask}
           providers={providers}
           onSend={onSend}
           onStop={onStop}
@@ -2832,21 +2910,41 @@ function ApplicationSettingsModal({
 }) {
   const { tr } = useI18n();
   const [section, setSection] = useState(initialSection);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef(0);
+  const requestClose = () => {
+    if (closing) return;
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = 0;
+      onClose();
+    }, 135);
+  };
+
+  useEffect(() => () => {
+    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, closing]);
 
   return (
     <div
       className="modal-backdrop application-settings-backdrop"
+      data-closing={closing ? "true" : undefined}
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <section
@@ -2867,7 +2965,7 @@ function ApplicationSettingsModal({
               <p>{tr("应用偏好与本地能力", "Application preferences and local capabilities")}</p>
             </div>
           </div>
-          <IconButton label={tr("关闭设置", "Close settings")} onClick={onClose}>
+          <IconButton label={tr("关闭设置", "Close settings")} onClick={requestClose}>
             <X size={18} />
           </IconButton>
         </header>
@@ -2930,6 +3028,7 @@ function ApplicationSettingsModal({
           </nav>
 
           <main className={`application-settings-content ${section}-section`}>
+            <div key={section} className="settings-section-stage">
             {section === 'personalization' ? <PersonalizationSettings appearance={appearance} theme={theme} onCreateWithAgent={onCreateThemeWithAgent} /> : section === 'account' ? <AccountSettings /> : section === "permissions" ? (
               <PermissionsSettings task={task} onUpdateTask={onUpdateTask} sandboxStatus={sandboxStatus} sandboxPreparing={sandboxPreparing} onPrepareSandbox={onPrepareSandbox} />
             ) : section === "creative-plugins" ? <CreativePluginsSettings preferences={creativePlugins} onChange={onCreativePluginChange} /> : section === "community-market" ? <CommunityMarketSettings /> : section === "agents" ? (
@@ -3000,7 +3099,7 @@ function ApplicationSettingsModal({
                       <span><RotateCcw size={17} /></span>
                       <div>
                         <strong>{tr("任务自动重试", "Automatic task retry")}</strong>
-                        <p>{tr("遇到可安全重试的临时错误，从上次检查点继续，不重做已完成的操作。退出应用后停止重试。", "Resume from the last checkpoint after a safe, temporary failure without repeating completed actions. Retries stop when you quit.")}</p>
+                        <p>{tr("仅控制整轮任务失败后从检查点自动续跑的次数（不含首次运行）。断网重连等待与单次请求临时恢复由运行控制独立处理，不消耗此处次数；登录失效、额度不足或手动停止不会自动重试。退出应用后停止重试。", "Controls only full-turn checkpoint auto-retries after failure (excluding the initial run). Network reconnect waits and single-request recovery are handled separately and do not consume this count; auth failures, quota exhaustion, and manual stops never auto-retry. Retries stop when you quit.")}</p>
                       </div>
                     </div>
                     <Switch checked={automaticRetry.enabled} label={tr("启用自动重试", "Enable automatic retry")}
@@ -3147,6 +3246,7 @@ function ApplicationSettingsModal({
                 </span>
               </section>
             )}
+            </div>
           </main>
         </div>
       </section>
@@ -3212,8 +3312,37 @@ function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1",
   );
+  const [sidebarRendered, setSidebarRendered] = useState(() => !sidebarCollapsed);
+  useEffect(() => {
+    if (!sidebarCollapsed) {
+      setSidebarRendered(true);
+      return undefined;
+    }
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) {
+      setSidebarRendered(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setSidebarRendered(false), 185);
+    return () => window.clearTimeout(timer);
+  }, [sidebarCollapsed]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [notice, setNotice] = useState("");
+  useEffect(() => {
+    const unsubscribe = window.desktop?.tasks?.onStorageNotice?.((payload) => {
+      if (payload?.kind !== "sqlite-rebuild-low-disk") return;
+      const beforeGb = ((Number(payload.beforeBytes) || 0) / (1024 ** 3)).toFixed(1);
+      const neededMb = Math.max(128, Math.ceil((Number(payload.requiredBytes) || 0) / (1024 ** 2)));
+      setNotice(
+        tr(
+          "运行日志库当前占用约 {size} GB，因磁盘剩余空间不足已暂缓压缩；腾出约 {need} MB 空间后重启即可自动释放。",
+          "The run journal currently uses ~{size} GB and skipped compaction due to low disk space; free ~{need} MB and restart to reclaim it automatically.",
+          { size: beforeGb, need: neededMb },
+        ),
+      );
+    });
+    return typeof unsubscribe === "function" ? unsubscribe : undefined;
+  }, [tr]);
   const changeCreativePlugin = (id, enabled) => {
     const next = normalizeCreativePlugins({ ...creativePluginsRef.current, [id]: enabled });
     creativePluginsRef.current = next;
@@ -3257,14 +3386,19 @@ function App() {
   const taskCheckpoint = useRef(null);
 
   const activeTask = tasks.find((task) => task.id === activeTaskId) || null;
-  const projects = useMemo(() => buildWorkspaceProjects(tasks), [tasks]);
+  const projectCatalog = useRef([]);
+  const fields = ["id","title","workspaceName","workspacePath","projectId","knowledgeEnabled","knowledgeProjectId","createdAt"];
+  if (tasks.length !== projectCatalog.current.length || tasks.some((task,i) => fields.some(key => projectCatalog.current[i][key] !== task[key])))
+    projectCatalog.current = tasks.map(task => Object.fromEntries(fields.map(key => [key, task[key]])));
+  const projectTasks = projectCatalog.current;
+  const projects = useMemo(() => buildWorkspaceProjects(projectTasks), [projectTasks]);
   const desktopPetContext = useRef(null);
   const desktopPetDialogue = useRef(null);
   desktopPetContext.current = (includeProjects, taskQuery, dialogueQuery) => {
     if (dialogueQuery) {
       if (!storageReady && window.desktop?.tasks) return { dialogue: { status: "history_not_ready" } };
       desktopPetDialogue.current ||= createDesktopPetDialogueIndex();
-      return desktopPetDialogue.current.lookup(projects, dialogueQuery, activeTaskId).then(dialogue => ({ dialogue }));
+      return desktopPetDialogue.current.lookup(buildWorkspaceProjects(tasksRef.current), dialogueQuery, activeTaskId).then(dialogue => ({ dialogue }));
     }
     if (taskQuery === "recent" || taskQuery === "completed") {
       return { recentTasks: recentPetTaskSummaries(tasksRef.current, taskQuery) };
@@ -3279,9 +3413,7 @@ function App() {
           : [],
       })),
     };
-    const selected = activeTask && getModel(providers, activeTask.providerId, activeTask.modelId);
-    const model = selected?.id && !selected.disabled ? selected : getAvailableModels(providers).find(item => !item.disabled);
-    return { model: model?.id ? { providerId: model.providerId, modelId: model.id } : null };
+    return resolveDesktopPetModel(providers, activeTask);
   };
   useEffect(() => {
     const api = window.desktop?.desktopPet;
@@ -3446,7 +3578,9 @@ function App() {
       }
       try {
         const desktopTasks = window.desktop.tasks;
-        const storedTasks = await desktopTasks.load();
+        const [storedTasks, recoverableRuns = []] = await Promise.all([
+          desktopTasks.load(), window.desktop.harness?.recoverableRuns?.(),
+        ]);
         const historyDiagnostics = await desktopTasks.diagnostics?.() || [];
         if (!active) return;
         const writable = !historyDiagnostics.some((item) => item.code === "TASK_INDEX_CORRUPT");
@@ -3460,13 +3594,12 @@ function App() {
           localStorage.getItem(DESKTOP_TASK_PREVIEW_KEY) === null ? readSavedTasks() : [];
         let hydratedTasks = storedTasks ?? importedTasks;
         if (!desktopTasks.patch && importedTasks.length) await desktopTasks.save(importedTasks);
-        const recoverableRuns =
-          (await window.desktop.harness?.recoverableRuns?.()) || [];
-        hydratedTasks = normalizeTaskProjects(mergeRecoverableRuns(
+        const recoverySummary = mergeRecoverableRunsWithSummary(
           hydratedTasks || [],
           recoverableRuns,
           tr,
-        ));
+        );
+        hydratedTasks = normalizeTaskProjects(recoverySummary.tasks);
         if (!active) return;
         if (desktopTasks.patch) {
           taskCheckpoint.current = createTaskCheckpointWriter({
@@ -3485,14 +3618,8 @@ function App() {
         );
         if (historyDiagnostics.length) {
           setNotice(tr("部分历史需要恢复，原始文件已保留；请勿用缓存覆盖。", "Some history needs recovery. Original files were preserved; do not replace them with cached data."));
-        } else if (recoverableRuns.length) {
-          setNotice(
-            tr(
-              "已恢复 {count} 个中断任务的检查点",
-              "Recovered checkpoints for {count} interrupted task(s)",
-              { count: recoverableRuns.length },
-            ),
-          );
+        } else if (recoverySummary.mergedTaskCount > 0) {
+          setNotice(formatRecoverableNotice(recoverySummary, tr));
         }
       } catch {
         if (active) setNotice(tr("任务历史加载失败，缓存仅供查看；已暂停自动保存以保护原件。", "History failed to load. Cache is view-only; automatic saving is paused to preserve the originals."));
@@ -3501,10 +3628,20 @@ function App() {
       }
     };
     void hydrateTasks();
+    const handleBeforeUnload = () => { void taskCheckpoint.current?.flush?.(); };
+    const unsubscribeFlushRequest = window.desktop?.tasks?.onFlushRequest?.(
+      () => taskCheckpoint.current?.flush?.(),
+    );
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("pagehide", handleBeforeUnload);
     return () => {
       active = false;
-      taskCheckpoint.current?.dispose();
+      unsubscribeFlushRequest?.();
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("pagehide", handleBeforeUnload);
+      const writer = taskCheckpoint.current;
       taskCheckpoint.current = null;
+      void writer?.close?.();
       window.clearTimeout(previewTimer);
     };
   }, []);
@@ -3559,19 +3696,22 @@ function App() {
 
   useEffect(() => {
     if (!providersReady || !providers.length) return;
-    setTasks((current) =>
-      current.map((task) => {
+    setTasks((current) => {
+      let changed = false;
+      const next = current.map((task) => {
         const selection = getModel(
           providers,
           task.providerId,
           task.modelId,
         );
+        if (!selection.providerId && !selection.id) return task;
         if (
-          task.providerId === selection.providerId &&
-          task.modelId === selection.id
+          (task.providerId || "") === (selection.providerId || "") &&
+          (task.modelId || "") === (selection.id || "")
         ) {
           return task;
         }
+        changed = true;
         return {
           ...task,
           providerId: selection.providerId,
@@ -3580,8 +3720,9 @@ function App() {
             ? task.thinking
             : false,
         };
-      }),
-    );
+      });
+      return changed ? next : current;
+    });
   }, [providersReady, providers]);
 
   useHarnessEvents({
@@ -3766,6 +3907,16 @@ function App() {
     return true;
   };
 
+  const sendRef = useRef(null);
+  const dispatchQueued = taskId => {
+    const next = taskStore.getSnapshot().find(t => t.id === taskId)?.messages.find(m => m.role === 'user' && m.queued);
+    if (!next || hasRendererTaskRun(runsRef.current, taskId)) return false;
+    queueMicrotask(() => {
+      if (!hasRendererTaskRun(runsRef.current, taskId))
+        sendRef.current?.("", [], { force: true, taskId, userMessageId: next.id });
+    });
+    return true;
+  };
   const sendMessage = (content, attachments = [], request = {}) => {
     if (typeof window.desktop?.harness?.run !== "function") {
       setNotice(tr("请在 Electron 桌面端运行 Harness", "Run the Harness in the Electron desktop app"));
@@ -3788,6 +3939,7 @@ function App() {
     const targetRunId = targetRunEntry?.[0] || null;
 
     if (targetRunId && !request.force) {
+      const steeringOwner = targetRunEntry[1];
       const createdAt = new Date().toISOString();
       if (
         window.desktop.harness.steer
@@ -3798,6 +3950,7 @@ function App() {
           content,
           attachments,
           steeringStatus: "pending",
+          steeringRunId: targetRunId,
           createdAt,
         };
         setTasks((current) =>
@@ -3826,12 +3979,11 @@ function App() {
                   ? {
                       ...task,
                       messages: task.messages.map((message) =>
-                        message.id === steeringMessage.id
+                        message.id === steeringMessage.id && message.steeringStatus === "pending" && !message.queued
                           ? {
                               ...message,
                               steeringStatus: "failed",
-                              queued: true,
-                              queuedAt: new Date().toISOString(),
+                              ...(steeringOwner.autoRetryCancelled ? {} : { queued: true, queuedAt: new Date().toISOString() }),
                             }
                           : message,
                       ),
@@ -3839,6 +3991,8 @@ function App() {
                   : task,
               ),
             );
+            if (steeringOwner.autoRetryCancelled || steeringOwner.modelHandoff) return;
+            if (dispatchQueued(targetTask.id)) return;
             setNotice(
               tr(
                 "即时纠偏未能接入，已自动转入下一轮队列",
@@ -3907,6 +4061,7 @@ function App() {
             message.id === request.userMessageId && message.queued,
         )
       : null;
+    if (request.userMessageId && !queuedSource) return false;
     const userMessage = retrySource
       ? {
           ...retrySource,
@@ -3957,7 +4112,7 @@ function App() {
         task.id === targetTask.id
           ? {
               ...task,
-              messages: retryAssistantId
+              messages: adoptPendingSteering(retryAssistantId
                 ? retrySource
                   ? replaceAssistantForRetry(
                       task,
@@ -3984,7 +4139,7 @@ function App() {
                     ...task.messages,
                     userMessage,
                     assistantMessage,
-                  ],
+                  ], runId),
             }
           : task,
       ),
@@ -4016,7 +4171,7 @@ function App() {
         runId,
         recoveryRunId: recoveryRunId || undefined,
         retryMode: request.retryMode,
-        ...(request.automaticRetryAttempt ? { automaticRetry: true } : {}),
+        ...(request.automaticRetryAttempt ? { automaticRetry: true, automaticRetryAttempt: request.automaticRetryAttempt, automaticRetryLimit: autoRetrySettings.current.attempts } : {}),
         retry: Boolean(retryAssistantId || recoveryRunId),
         taskId: targetTask.id,
         taskTitle: targetTask.title,
@@ -4048,7 +4203,7 @@ function App() {
               message.id !== userMessage.id,
           );
           const pendingIds = new Set(pendingSteering.map((message) => message.id));
-          return [
+          return projectMessagesForHarnessIpc([
             ...targetTask.messages.filter(
               (message) =>
                 !message.queued &&
@@ -4059,7 +4214,7 @@ function App() {
             ),
             userMessage,
             ...pendingSteering,
-          ];
+          ]);
         })(),
       }))
       .then((result) => {
@@ -4173,6 +4328,9 @@ function App() {
                           ...message,
                           status: "failed",
                           error: true,
+                          // IPC may reject before the replacement journal exists.
+                          // The durable parent follows resumedByRunId if admission did finish.
+                          ...(recoveryRunId ? { retryCheckpointId: recoveryRunId } : (!runsRef.current.get(runId)?.journaled ? { preJournalFailure: true } : {})),
                           content: cleanMessage,
                           route: (() => {
                             const route = closeRunningRouteEntries(
@@ -4252,42 +4410,12 @@ function App() {
           automaticRetryQueue.current.enqueue(retryEntry, delay, entry => launchAutomaticRetry.current?.(entry));
           return;
         }
-        const nextQueued = currentTasks
-          .filter((task) => task.id === targetTask.id)
-          .flatMap((task) =>
-            task.messages
-              .filter(
-                (message) =>
-                  message.role === "user" &&
-                  message.queued &&
-                  message.id !== userMessage.id,
-              )
-              .map((message) => ({ taskId: task.id, message })),
-          )
-          .sort((left, right) =>
-            String(left.message.queuedAt || left.message.createdAt).localeCompare(
-              String(right.message.queuedAt || right.message.createdAt),
-            ),
-          )[0];
-        if (nextQueued) {
-          setRunStatus({
-            title: tr("正在继续排队的追问", "Starting the queued follow-up"),
-            detail: tr(
-              "上一轮已结束，正在载入下一条问题",
-              "The previous run finished; loading the next question",
-            ),
-          });
-          window.setTimeout(() => {
-            if (hasRendererTaskRun(runsRef.current, nextQueued.taskId)) return;
-            sendMessage("", [], {
-              force: true,
-              taskId: nextQueued.taskId,
-              userMessageId: nextQueued.message.id,
-            });
-          }, 40);
-        } else {
-          setRunStatus(null);
+        if (terminalResult?.status === 'completed') {
+          // A turn can finish after accepting steering but before applying it.
+          setTasks(current => queueUnconsumedGuidance(current, targetTask.id, runId));
         }
+        if (!autoRetryCancelled && !dispatchQueued(targetTask.id)) setRunStatus(null);
+        void taskCheckpoint.current?.flush?.();
       });
 
     return true;
@@ -4417,7 +4545,8 @@ function App() {
     };
     const canSwitchModels = () => {
       const current = taskStore.getSnapshot().find(item => item.id === task?.id);
-      return current?.providerId === modelHandoff.providerId && current?.modelId === modelHandoff.modelId &&
+      return !runsRef.current.get(modelHandoff.runId)?.autoRetryCancelled &&
+        current?.providerId === modelHandoff.providerId && current?.modelId === modelHandoff.modelId &&
         current.workspacePath === task.workspacePath && current.messages.some(item => item.id === assistantMessage.id &&
           !item.supersededByRetryId && !item.anchorRestoredAt && !item.replyDelivered && item.status !== 'completed');
     };
@@ -4470,7 +4599,7 @@ function App() {
       interruptRun: window.desktop?.harness?.interrupt
         ? (runId) => window.desktop.harness.interrupt(runId, modelHandoff && { providerId: modelHandoff.providerId, modelId: modelHandoff.modelId })
         : undefined,
-      interruptActive: !automaticEntry && Boolean(modelHandoff || assistantMessage.recoverable),
+      interruptActive: Boolean(modelHandoff),
       expectedRunId: modelHandoff?.runId,
       canProceed: modelHandoff ? canSwitchModels : automaticEntry ? canStartAutomatically : stoppedNoticeResume ? canResumeStoppedNotice : undefined,
       onReady: () => {
@@ -4573,6 +4702,7 @@ function App() {
   };
 
   useLayoutEffect(() => {
+    sendRef.current = sendMessage;
     launchAutomaticRetry.current = (entry) => {
       const message = taskStore.getSnapshot().find(task => task.id === entry.taskId)
         ?.messages.find(message => message.id === entry.assistantId);
@@ -4738,6 +4868,10 @@ function App() {
       }
 
       const restoredIds = new Set(result.restoredCheckpoints || []);
+      for (const item of targets) {
+        const id = item.recoverable?.runId || item.runId;
+        if (restoredIds.has(item.id) && id) void window.desktop.harness?.acknowledgeRecovery?.(id)?.catch(() => {});
+      }
       const restoredAt =
         result.restoredAt || new Date().toISOString();
       const restoreNotice = {
@@ -4810,7 +4944,7 @@ function App() {
   const confirmMessageChanges = (messageId) => {
     const confirmedAt = new Date().toISOString();
     setTasks((current) =>
-      current.map((task) => ({
+      current.map((task) => !task.messages.some(m => m.id === messageId) ? task : ({
         ...task,
         messages: task.messages.map((message) =>
           message.id === messageId
@@ -4827,7 +4961,7 @@ function App() {
     { path, content, savedAt },
   ) => {
     setTasks((current) =>
-      current.map((task) => ({
+      current.map((task) => !task.messages.some(m => m.id === messageId) ? task : ({
         ...task,
         messages: task.messages.map((message) => {
           if (message.id !== messageId) return message;
@@ -4899,9 +5033,10 @@ function App() {
         setExternalControlOpen(true);
       }} />
       {!welcomeOpen && <div className="app-content">
-        {!sidebarCollapsed && (
-          <Sidebar
-            tasks={tasks}
+        {sidebarRendered && (
+          <StableSidebar
+            collapsed={sidebarCollapsed}
+            tasks={projectTasks}
             onOpenAccountSettings={() => openApplicationSettings("account")}
             activeTaskId={activeTaskId}
             onSelectTask={setActiveTaskId}

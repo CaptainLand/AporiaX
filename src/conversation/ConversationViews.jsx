@@ -142,32 +142,80 @@ function MessageLink({ href, children, title }) {
     {...interactions}>{children}</a>;
 }
 
+const MARKDOWN_COMPONENTS = {
+  pre: MarkdownCodeBlock,
+  table: MarkdownTable,
+  a: MessageLink,
+  img: MessageImage,
+  'aporiax-reply-toggle': MarkdownReplyToggle,
+};
+const MARKDOWN_PLUGINS_PLAIN = [remarkGfm, remarkAutolinkBoundary];
+const MARKDOWN_PLUGINS_TOGGLE = [remarkGfm, remarkAutolinkBoundary, remarkInlineReplyToggle];
+const markdownUrlTransform = (url, key) => (key === "href" ? messageLinkUrl(url) : defaultUrlTransform(url));
+
+function splitStreamingMarkdown(text) {
+  if (text.length <= 600) return null;
+  const lines = text.split("\n");
+  let inFence = false;
+  let fenceChar = "";
+  let offset = 0;
+  let lastSafeSplit = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inFence) { inFence = true; fenceChar = ch; }
+      else if (ch === fenceChar) { inFence = false; fenceChar = ""; }
+    }
+    const nextOffset = offset + line.length + 1;
+    if (!inFence && line.trim() === "" && i > 0 && i + 1 < lines.length) {
+      const next = lines[i + 1];
+      if (next.trim() !== "" && !/^\s*(?:[|>*+-]|\d+\.)/.test(next)) {
+        lastSafeSplit = nextOffset;
+      }
+    }
+    offset = nextOffset;
+  }
+  if (lastSafeSplit < 300 || text.length - lastSafeSplit < 1) return null;
+  return [text.slice(0, lastSafeSplit), text.slice(lastSafeSplit)];
+}
+
+const MarkdownSegment = React.memo(function MarkdownSegment({ content, plugins }) {
+  return (
+    <ReactMarkdown
+      remarkPlugins={plugins}
+      urlTransform={markdownUrlTransform}
+      components={MARKDOWN_COMPONENTS}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+});
+
 // Model/effort changes leave message text intact. Keep the parsed Markdown tree
 // instead of reparsing the entire history during the slider's release frame.
-const MarkdownMessage = React.memo(function MarkdownMessage({ content, trailingAction }) {
+const MarkdownMessage = React.memo(function MarkdownMessage({ content, trailingAction, streaming = false }) {
   const normalizedContent = String(content || "")
     .replace(/<svg\b[\s\S]*?<\/svg>/gi, "")
     .replace(
       /!\[[^\]]*\]\((?:data:image\/svg\+xml|[^)\s]+\.svg)[^)]*\)/gi,
       "",
     );
+  const plugins = trailingAction ? MARKDOWN_PLUGINS_TOGGLE : MARKDOWN_PLUGINS_PLAIN;
+  const split = streaming && !trailingAction ? splitStreamingMarkdown(normalizedContent) : null;
 
   return (
     <ReplyAction.Provider value={trailingAction}>
     <div className="markdown-message">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkAutolinkBoundary, ...(trailingAction ? [remarkInlineReplyToggle] : [])]}
-        urlTransform={(url, key) => key === "href" ? messageLinkUrl(url) : defaultUrlTransform(url)}
-        components={{
-          pre: MarkdownCodeBlock,
-          table: MarkdownTable,
-          a: MessageLink,
-          img: MessageImage,
-          'aporiax-reply-toggle': MarkdownReplyToggle,
-        }}
-      >
-        {normalizedContent}
-      </ReactMarkdown>
+      {split ? (
+        <>
+          <MarkdownSegment content={split[0]} plugins={MARKDOWN_PLUGINS_PLAIN} />
+          <MarkdownSegment content={split[1]} plugins={MARKDOWN_PLUGINS_PLAIN} />
+        </>
+      ) : (
+        <MarkdownSegment content={normalizedContent} plugins={plugins} />
+      )}
     </div>
     </ReplyAction.Provider>
   );
@@ -962,7 +1010,7 @@ function AssistantMessage({ message, onRetry, onOpenAnchor, taskRunning, progres
           failed ? (
             <><FailedRunContent message={message} />{replyToggle}</>
           ) : (
-            <MarkdownMessage content={message.content} trailingAction={replyToggle} />
+            <MarkdownMessage content={message.content} trailingAction={replyToggle} streaming={message.status === "running"} />
           )
         ) : message.status === "running" ? null : (
           <><span className="stream-placeholder">{tr("暂无回复内容", "No response content")}</span>{replyToggle}</>

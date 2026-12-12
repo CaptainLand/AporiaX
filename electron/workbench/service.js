@@ -407,7 +407,7 @@ export function createWorkbenchService({ getWindow, confirmExternalRead = async 
               await r.close();
               // Preserve delivered terminal logs, but do not accumulate hidden
               // test-process records after their task has finished.
-              if (!r.present) resources.delete(r.id);
+              if (!r.present) { resources.delete(r.id); manager.forget(r.id); }
             }
           });
         }

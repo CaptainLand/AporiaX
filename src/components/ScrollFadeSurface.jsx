@@ -23,8 +23,14 @@ export function ScrollFadeSurface({ scrollRef, enabled = true, fadeBottom = true
     const resize = new ResizeObserver(schedule);
     resize.observe(scroll);
     for (const child of scroll.children) resize.observe(child);
-    const content = new MutationObserver(schedule);
-    content.observe(scroll, { childList: true, subtree: true, characterData: true });
+    const content = new MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.removedNodes) if (node.nodeType === 1) resize.unobserve(node);
+        for (const node of record.addedNodes) if (node.nodeType === 1) resize.observe(node);
+      }
+      schedule();
+    });
+    content.observe(scroll, { childList: true });
     scroll.addEventListener('scroll', schedule, { passive: true });
     measure();
     return () => {

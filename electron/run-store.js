@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { createHash, randomUUID } from "node:crypto";
 import { initializeChunkSchema, encodeContext, decodeContext, storeBytes, loadBytes, loadByteRange, digest, CapturedRunContext, thawContext, contextMemo } from "./context-chunks.js";
 import { gzipSync, gunzipSync } from "node:zlib";
@@ -151,6 +152,7 @@ function preparedStatement(database, sql) {
   return statement;
 }
 
+export function initializeRunStoreSchema(database) { return initializeSchema(database); }
 function initializeSchema(database) {
   const isEmpty = Number(database.prepare("PRAGMA page_count").get()?.page_count || 0) === 0;
   if (isEmpty) database.exec("PRAGMA auto_vacuum = INCREMENTAL;");
@@ -158,6 +160,7 @@ function initializeSchema(database) {
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA journal_size_limit = 67108864;
     PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS event_store_meta (
@@ -386,7 +389,7 @@ async function migrateLegacyStore(database, dataDirectory) {
 async function getDatabase(dataDirectory) {
   const directory = String(dataDirectory || "").trim();
   if (!directory) throw new Error("A data directory is required for the run store.");
-  while (maintenanceGates.has(directory)) await maintenanceGates.get(directory);
+  while (maintenanceGates.has(directory)) await maintenanceGates.get(directory).catch(() => {});
   if (databases.has(directory)) return databases.get(directory);
   if (openingDatabases.has(directory)) return openingDatabases.get(directory);
   const opening = openDatabase(directory);
@@ -410,7 +413,7 @@ async function openDatabase(directory) {
 }
 
 export async function closeRunJournalStore(dataDirectory = null) {
-  await Promise.all([...openingDatabases.values(), ...maintenanceGates.values()]);
+  await Promise.allSettled([...openingDatabases.values(), ...maintenanceGates.values()]);
   if (dataDirectory != null) {
     const key = String(dataDirectory || "").trim();
     const database = databases.get(key);
@@ -700,6 +703,10 @@ export async function listRunRecords(dataDirectory, { runIds, taskId, status, wo
 // the journal in writer mode nor loads Witness, checkpoints or whole results.
 export async function readRecentDesktopTaskRuns(dataDirectory, taskIds, statuses) {
   if (!taskIds.length || !statuses.length) return [];
+  const directory = String(dataDirectory || "").trim();
+  if (directory && maintenanceGates.has(directory)) {
+    await maintenanceGates.get(directory).catch(() => {});
+  }
   const dbPath = getDatabasePath(dataDirectory);
   try { await access(dbPath); }
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
@@ -850,16 +857,18 @@ export async function listRecoverableRuns(dataDirectory) {
   const database = await getDatabase(dataDirectory);
   return database
     .prepare(
-      `SELECT * FROM runs
+      `SELECT recent.*, CASE WHEN json_valid(rr.payload_json) THEN substr(json_extract(rr.payload_json, '$.content'),1,4096) END AS excerpt
+       FROM (SELECT * FROM runs
        WHERE (status IN ('running', 'paused') OR
          (status IN ('failed', 'interrupted', 'blocked', 'partial', 'needs_input') AND
            (EXISTS (SELECT 1 FROM run_checkpoints WHERE run_checkpoints.run_id = runs.run_id) OR
             EXISTS (SELECT 1 FROM run_operations WHERE run_operations.run_id = runs.run_id))))
          AND recovered_at IS NULL AND resumed_by_run_id = ''
-       ORDER BY started_at ASC`,
+       ORDER BY updated_at DESC LIMIT 300) recent
+       LEFT JOIN run_results rr ON rr.run_id = recent.run_id ORDER BY recent.started_at ASC`,
     )
     .all()
-    .map(rowToMetadata);
+    .map(row => ({ ...rowToMetadata(row), ...(typeof row.excerpt === "string" && row.excerpt ? { resultContent: row.excerpt } : {}) }));
 }
 
 export async function findConfirmedRunOperation(dataDirectory, runId, fingerprint) {
@@ -974,6 +983,90 @@ export async function acknowledgeRecoverableRun(dataDirectory, runId) {
   });
 }
 
+function serializableMaintenanceOptions(options = {}, allowRebuild = true) {
+  const out = { allowRebuild };
+  const keys = [
+    "now", "completedContextGraceMs", "retainUnacknowledgedMs", "retainOperationsMs",
+    "retainEventsMs", "retainResultsMs", "maxRetainedEventRuns", "maxRetainedResults",
+    "keepRunIds", "rebuildMinFreeBytes", "rebuildFreeRatio",
+    "rebuildForceFreeBytes", "minFreeDiskBytes",
+  ];
+  for (const key of keys) {
+    if (options[key] !== undefined) out[key] = options[key];
+  }
+  return out;
+}
+
+function resolveMaintenanceWorkerUrl() {
+  const url = new URL("./run-store-maintenance-worker.js", import.meta.url);
+  if (url.protocol === "file:" && url.pathname.includes("app.asar/")) {
+    return new URL(url.href.replace("app.asar/", "app.asar.unpacked/"));
+  }
+  return url;
+}
+
+function isWorkerBootstrapError(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return (
+    ["ERR_MODULE_NOT_FOUND", "ENOENT", "ERR_WORKER_UNSUPPORTED_EXTENSION", "ERR_WORKER_INVALID_EXEC_ARGV"].includes(code) ||
+    /Cannot find (?:module|package)|app\.asar/i.test(message)
+  );
+}
+
+function runMaintenanceInWorker({ dataDirectory, dbPath, options }) {
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      // Omit execArgv so Node inherits only worker-safe flags (including --experimental-sqlite)
+      // and never throws ERR_WORKER_INVALID_EXEC_ARGV on host flags like --max-old-space-size.
+      worker = new Worker(resolveMaintenanceWorkerUrl(), {
+        workerData: { dataDirectory, dbPath, options },
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    worker.once("message", (msg) => {
+      if (msg?.ok) done(resolve, msg.result);
+      else {
+        const err = new Error(msg?.error?.message || "Run store maintenance worker failed.");
+        if (msg?.error?.code) err.code = msg.error.code;
+        done(reject, err);
+      }
+    });
+    worker.once("error", (error) => done(reject, error));
+    worker.once("exit", (code) => {
+      if (!settled) done(reject, new Error(`Run store maintenance worker exited unexpectedly (${code}).`));
+    });
+  });
+}
+
+async function runMaintenanceInProcess({ directory, dbPath, options, allowRebuild }) {
+  const database = databases.get(directory) || (await openDatabase(directory));
+  const pruned = pruneRunJournalDatabase(database, options);
+  let rebuild = null;
+  if (allowRebuild && shouldRebuildLegacyDatabase(pruned.metrics, options)) {
+    try { database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
+    databases.delete(directory);
+    database.close();
+    rebuild = await rebuildRunJournalDatabase({
+      dataDirectory: directory,
+      dbPath,
+      initializeSchema,
+      liveBytes: pruned.metrics.liveBytes,
+      minFreeDiskBytes: options.minFreeDiskBytes,
+    });
+  }
+  return { ...pruned, rebuild, executedInWorker: false };
+}
+
 export async function maintainRunJournalStore(dataDirectory, options = {}) {
   const directory = String(dataDirectory || "").trim();
   if (!directory) throw new Error("A data directory is required for the run store.");
@@ -982,27 +1075,36 @@ export async function maintainRunJournalStore(dataDirectory, options = {}) {
   const task = (async () => {
     try { await access(dbPath); }
     catch (error) { if (error?.code === "ENOENT") return { skipped: true, reason: "missing-database" }; throw error; }
-    if (openingDatabases.has(directory)) await openingDatabases.get(directory);
-    const database = databases.get(directory) || (await openDatabase(directory));
-    const pruned = pruneRunJournalDatabase(database, options);
-    let rebuild = null;
-    if (
-      options.allowRebuild !== false &&
-      (!options.canRebuild || options.canRebuild()) &&
-      shouldRebuildLegacyDatabase(pruned.metrics, options)
-    ) {
-      try { database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
+    if (openingDatabases.has(directory)) await openingDatabases.get(directory).catch(() => {});
+    if (typeof options.canMaintain === "function" && !options.canMaintain()) {
+      return { skipped: true, reason: "active-runs" };
+    }
+    const allowRebuild = options.allowRebuild !== false && (!options.canRebuild || Boolean(options.canRebuild()));
+    if (options.useWorker === false) {
+      return runMaintenanceInProcess({ directory, dbPath, options, allowRebuild });
+    }
+    // Close main-thread SQLite handle while holding maintenanceGates so the
+    // Worker thread owns exclusive file/swap access without blocking main event loop.
+    const openHandle = databases.get(directory);
+    if (openHandle) {
+      try { openHandle.exec("PRAGMA wal_checkpoint(PASSIVE);"); } catch {}
       databases.delete(directory);
-      database.close();
-      rebuild = await rebuildRunJournalDatabase({
+      openHandle.close();
+    }
+    try {
+      const result = await runMaintenanceInWorker({
         dataDirectory: directory,
         dbPath,
-        initializeSchema,
-        liveBytes: pruned.metrics.liveBytes,
-        minFreeDiskBytes: options.minFreeDiskBytes,
+        options: serializableMaintenanceOptions(options, allowRebuild),
       });
+      return { ...result, executedInWorker: true };
+    } catch (error) {
+      // Never silently disable maintenance in packaged/restricted runtimes where Worker bootstrap fails.
+      if (isWorkerBootstrapError(error)) {
+        return runMaintenanceInProcess({ directory, dbPath, options, allowRebuild });
+      }
+      throw error;
     }
-    return { ...pruned, rebuild };
   })();
   maintenanceGates.set(directory, task);
   try { return await task; }
@@ -1025,12 +1127,14 @@ export async function runJournalStats(dataDirectory) {
 export async function readClarificationLedger(dataDirectory, key) {
   const database = await getDatabase(dataDirectory);
   const row = database.prepare("SELECT payload_json FROM user_clarifications WHERE scope_key=?").get(key);
-  return row ? JSON.parse(row.payload_json) : null;
+  if (!row) return null;
+  const { retentionUpdatedAt, ...ledger } = JSON.parse(row.payload_json);
+  return ledger;
 }
 export async function writeClarificationLedger(dataDirectory, key, state, revision) {
   if (!/^[a-f0-9]{64}$/.test(key) || state.revision !== revision + 1) throw new Error("CLARIFICATION_LEDGER_INVALID");
   const database = await getDatabase(dataDirectory);
-  const payload = JSON.stringify(state);
+  const payload = JSON.stringify({ ...state, retentionUpdatedAt: new Date().toISOString() });
   const result = revision === 0
     ? database.prepare("INSERT OR IGNORE INTO user_clarifications(scope_key,revision,payload_json) VALUES(?,?,?)").run(key, state.revision, payload)
     : database.prepare("UPDATE user_clarifications SET revision=?,payload_json=? WHERE scope_key=? AND revision=?").run(state.revision, payload, key, revision);

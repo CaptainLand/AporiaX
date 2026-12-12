@@ -107,6 +107,7 @@ export function routeActivityRecords(run) {
   const byCall = new Map(entries.map((entry) => [callKey(entry), entry]).filter(([key]) => key));
   const seen = new Set();
   const ids = new Set();
+  const witnessIds = new Set(witness.map(r => r.id));
   const records = witness.map((record) => {
     const key = callKey(record), entry = key ? byCall.get(key) : null;
     if (key) seen.add(key);
@@ -116,7 +117,7 @@ export function routeActivityRecords(run) {
   // outside the bounded Witness window without duplicating matched calls.
   for (const entry of entries) {
     const key = callKey(entry);
-    if (key ? seen.has(key) : witness.some((record) => record.id === entry.id)) continue;
+    if (key ? seen.has(key) : witnessIds.has(entry.id)) continue;
     records.push({ ...entry, kind: entry.tool ? 'tool' : 'status', eventType: 'legacy.route', actor: entry.agentId ? 'subagent' : 'main' });
   }
   const state = routeRunStatus(run);
@@ -127,10 +128,11 @@ export function routeActivityRecords(run) {
     const status = missingToolResult ? 'unknown' : active && FINAL.has(state) ? (state === 'completed' ? 'unknown' : state) : active && state === 'paused' ? 'paused' : record.status || 'unknown';
     return { ...record, id: record.id || `activity-${index}`, status, completedAt, elapsedMs: record.elapsedMs ?? (completedAt && record.startedAt ? Math.max(0, Date.parse(completedAt) - Date.parse(record.startedAt)) : 0), _order: index };
   }).filter((record) => {
+    record._time = Date.parse(record.startedAt);
     if (ids.has(record.id)) return false;
     ids.add(record.id); return true;
   }).sort((a, b) => {
-    const timeA = Date.parse(a.startedAt), timeB = Date.parse(b.startedAt);
+    const timeA = a._time, timeB = b._time;
     return Number.isFinite(timeA) && Number.isFinite(timeB) ? timeA - timeB || a._order - b._order : a._order - b._order;
   });
 }

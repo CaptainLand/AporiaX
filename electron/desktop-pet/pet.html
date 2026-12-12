@@ -11,7 +11,13 @@
   <div id="reaction" role="status" hidden></div>
   <button id="companion" data-state="idle" type="button" aria-label="打开 AporiaX">
     <span class="glow" aria-hidden="true"></span>
-    <img id="sprite" src="aporia-idle.png" alt="" draggable="false">
+    <span id="ground-shadow" aria-hidden="true"></span>
+    <span id="sprite-stage" aria-hidden="true">
+      <span id="sprite-body">
+        <img id="sprite" class="sprite-layer is-front" src="aporia-idle.png" alt="" draggable="false">
+        <img id="sprite-alt" class="sprite-layer" alt="" draggable="false">
+      </span>
+    </span>
     <span id="badge" aria-hidden="true" hidden></span>
   </button>
   <button id="dock-handle" type="button" aria-label="展开 AporiaX" hidden></button>

@@ -176,6 +176,14 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
         disposeChildStreams(child);
         notify(record);
         emit({ type: "process.exited", ...publicState(record) });
+        const retired = [...processes.values()].filter(p => p.status === "exited" && !p.waiters?.size);
+        for (const prior of retired.slice(0, -4)) {
+          if (prior.output.length > 8192) {
+            prior.baseOffset += prior.output.length - 8192;
+            prior.output = prior.output.slice(-8192);
+          }
+        }
+        for (const prior of retired.slice(0, -32)) processes.delete(prior.id);
         void snapshot?.close().catch(error => emit({ type: 'process.output', processId: record.id, stream: 'stderr', text: `Safe preview cleanup failed: ${error.message}` }));
       });
       emit({ type: "process.started", ...publicState(record) });
@@ -260,6 +268,10 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
       return publicState(record);
     },
 
+    forget(processId) {
+      const record = processes.get(processId);
+      if (record && record.status !== "running") processes.delete(processId);
+    },
     async closeAll() {
       await Promise.all([...processes.values()].map(async (record) => {
         if (record.status === "running" || record.status === "stopping") {

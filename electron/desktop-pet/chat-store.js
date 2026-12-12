@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { atomicWriteFile, serializeStorage } from "../storage/atomic-file.js";
 
+const MAX_PERSISTED_PET_MESSAGES = 500;
+
 export function createDesktopPetChatStore(dataDirectory) {
   const pathFor = () => join(dataDirectory(), "security", "desktop-pet-chat.json");
   return {
@@ -17,7 +19,10 @@ export function createDesktopPetChatStore(dataDirectory) {
     },
     save(snapshot) {
       const path = pathFor();
-      const data = JSON.stringify({ version: 1, ...snapshot });
+      const messages = Array.isArray(snapshot?.messages) && snapshot.messages.length > MAX_PERSISTED_PET_MESSAGES
+        ? snapshot.messages.slice(-MAX_PERSISTED_PET_MESSAGES)
+        : snapshot?.messages;
+      const data = JSON.stringify({ version: 1, ...snapshot, ...(messages ? { messages } : {}) });
       return serializeStorage(path, () => atomicWriteFile(path, data));
     },
   };

@@ -855,6 +855,7 @@ try {
   );
 
   const localSandboxResponses = [
+    createToolDelta("local-sandbox-tools", "enable_task_tools", { groups: ["terminal"] }),
     createToolDelta("local-sandbox-command", "run_command", {
       command: "npm test",
       cwd: ".",
@@ -868,7 +869,7 @@ try {
   let englishSystemPrompt = "";
   globalThis.fetch = async (_url, options) => {
     const requestBody = JSON.parse(options.body);
-    englishSystemPrompt = requestBody.messages?.[0]?.content || "";
+    englishSystemPrompt = requestBody.messages.filter(m => m.role === "system").map(m => m.content).join("\n");
     const delta = localSandboxResponses[localSandboxIndex];
     localSandboxIndex += 1;
     if (!delta) {
@@ -924,19 +925,20 @@ try {
   assert.equal(localSandboxHarnessResult.status, "completed");
   assert.equal(localSandboxExecutorCalled, true);
   assert.equal(localSandboxApprovals, 1);
-  assert.equal(localSandboxHarnessResult.steps[0]?.success, true);
+  const commandStep = localSandboxHarnessResult.steps.find(step => step.name === "run_command");
+  assert.equal(commandStep?.success, true);
   assert.equal(
-    localSandboxHarnessResult.steps[0]?.command,
+    commandStep?.command,
     "npm test",
   );
   assert.match(
     englishSystemPrompt,
-    /Reply to the user in English/,
+    /Reply (?:to the user )?in English/,
     "the selected interface language must reach the Harness system prompt",
   );
   assert.match(
     englishSystemPrompt,
-    /temporary copy of the authorized workspace/,
+    /temporary workspace copy with conflict-checked syncing.*not OS isolation/,
     "the Harness must describe local workspace isolation accurately",
   );
 
@@ -1174,7 +1176,7 @@ try {
       name: "runtime-self-check-fixture",
       type: "module",
       scripts: {
-        test: "node --check checked.js",
+        test: "node --check core/checked.js",
       },
     }),
     "utf8",
@@ -1198,7 +1200,7 @@ try {
       ],
     }),
     createToolDelta("write-1", "write_file", {
-      path: "checked.js",
+      path: "core/checked.js",
       content: "export const checked = true;\n",
     }),
     createToolDelta("explicit-review-1", "request_self_check", { reason: "Review initial implementation", verification: [] }),
@@ -1225,11 +1227,11 @@ try {
       case_sensitive: true,
     }),
     createToolDelta("patch-1", "apply_patch", {
-      path: "checked.js",
+      path: "core/checked.js",
       old_text: "checked = true",
       new_text: "checked = 'reviewed'",
     }),
-    createToolDelta("explicit-review-2", "request_self_check", { reason: "Review patched module", verification: [{ command: "npm run test", cwd: ".", reason: "Syntax check for checked.js" }] }),
+    createToolDelta("explicit-review-2", "request_self_check", { reason: "Review patched module", verification: [{ command: "npm run test", cwd: ".", reason: "Syntax check for core/checked.js" }] }),
     { content: "实现与显式检查均已完成。" },
   ];
   let scriptedResponseIndex = 0;
@@ -1246,7 +1248,7 @@ try {
       return createSseResponse(
         stagedReviewRound % 2 === 1
           ? createToolDelta("staged-review-read", "read_file", {
-              path: "checked.js",
+              path: "core/checked.js",
             })
           : {
               content: JSON.stringify({
@@ -1289,7 +1291,7 @@ try {
       return createSseResponse(
         understandingCuratorRound === 1
           ? createToolDelta("understanding-read", "read_file", {
-              path: "checked.js",
+              path: "core/checked.js",
             })
           : {
               content: JSON.stringify({
@@ -1298,12 +1300,12 @@ try {
                   {
                     operation: "upsert",
                     category: "module",
-                    content: "checked.js exports the reviewed marker used by the runtime fixture.",
+                    content: "core/checked.js exports the reviewed marker used by the runtime fixture.",
                     confidence: 0.91,
                     evidence: [
                       {
                         type: "file",
-                        reference: "checked.js",
+                        reference: "core/checked.js",
                         detail: "Read after the progressive self-check passed.",
                       },
                     ],
@@ -1341,6 +1343,7 @@ try {
     thinking: false,
     effort: "high",
     permission: "workspace-write",
+    executionMode: "isolated",
     approvalMode: "sandbox-auto",
     understandingDirectory: join(testRoot, "understanding-integration"),
     knowledgeEnabled: true, knowledgeProjectId: "legacy",
@@ -1386,7 +1389,7 @@ try {
     "a changed file version must be reviewed again after a later patch",
   );
   assert.deepEqual(harnessResult.selfCheck?.reviewedFiles, [
-    "checked.js",
+    "core/checked.js",
   ]);
   assert.equal(harnessResult.selfCheck?.verification?.passed, true);
   assert.equal(
@@ -1399,7 +1402,7 @@ try {
   assert.equal(stagedVerifyRound, 0);
   assert.ok(harnessResult.steps.some((step) => step.name === "run_command" && step.success), "deterministic verification still executes the real command");
   assert.equal(
-    await readFile(join(testRoot, "checked.js"), "utf8"),
+    await readFile(join(testRoot, "core", "checked.js"), "utf8"),
     "export const checked = 'reviewed';\n",
   );
   assert.equal(scriptedResponseIndex, scriptedModelResponses.length);
@@ -1441,7 +1444,7 @@ try {
       (event) =>
         event.type === "tool.started" &&
         event.tool === "write_file" &&
-        event.path === "checked.js",
+        event.path === "core/checked.js",
     ),
     true,
     "live tool events should identify the file currently being edited",
@@ -1768,6 +1771,7 @@ try {
     effort: "high",
     permission: "workspace-write",
     approvalMode: "sandbox-auto",
+    requestApproval: async () => ({ approved: true }),
     messages: [
       {
         role: "user",

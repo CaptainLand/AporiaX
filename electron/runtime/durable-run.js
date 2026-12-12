@@ -141,7 +141,8 @@ async function reconcile(context, tool, input, fingerprint, requestApproval, sco
 export async function executeDurableTool(tool, input, execute, requestApproval, { scope = null } = {}) {
   const context = storage.getStore();
   await context?.control?.waitIfPaused(context.signal);
-  if (!context || READ_ONLY.has(tool)) return execute();
+  const track = fn => context?.control?.runTool ? context.control.runTool(fn) : fn();
+  if (!context || READ_ONLY.has(tool)) return track(execute);
   const operationId = randomUUID();
   const fingerprint = createHash("sha256").update(JSON.stringify(scope ? [tool, stableInput(input), scope] : [tool, stableInput(input)])).digest("hex");
   await reconcile(context, tool, input, fingerprint, requestApproval, scope);
@@ -158,6 +159,13 @@ export async function executeDurableTool(tool, input, execute, requestApproval, 
     await context.operation({ ...intent, state: "cancelled", resolution: "aborted-before-execution" });
     abortIfNeeded(context);
   }
+  // Model handoff must not abort an in-flight effect or its durable receipt.
+  // Do not count tools waiting for approval or waiting at a pause boundary.
+  return track(() => executeAndRecord(context, intent, execute));
+}
+
+async function executeAndRecord(context, intent, execute) {
+  const { tool } = intent;
   let result;
   try { result = await execute(); }
   catch (error) {

@@ -250,7 +250,8 @@ try {
       assert(body.messages.some((message) => message.content === "Do not delete the original file; preserve KEEP_USER_CONSTRAINT."));
       assert(body.messages.some((message) => message.content?.includes("Keep old recovery source")));
       return sse({ content: "Continued with a source-backed summary." });
-    }, { messages: [...history, { role: "user", content: "Continue" }], provider: { ...provider, models: [{ ...provider.models[0], contextWindow: 64000 }] }, loopPolicy: { maxBriefSummaries: 1 } });
+    // New tasks archive assistant messages on demand. A legacy resume still has full history pressure.
+    }, { recoveryContext: { runId: "legacy-summary", contexts: {} }, messages: [...history, { role: "user", content: "Continue" }], provider: { ...provider, models: [{ ...provider.models[0], contextWindow: 64000 }] }, loopPolicy: { maxBriefSummaries: 1 } });
     assert.equal(run.result.status, "completed", JSON.stringify({ content: run.result.content, contextBudget: run.result.contextBudget, summaryCalls })); assert(summaryCalls > 0 && summaryCalls <= 8); assert.equal(run.result.rollingContext.revision, summaryCalls);
   });
   await test("actual child loop records scoped evidence and continues the same durable decision session", async () => {

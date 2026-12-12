@@ -11,12 +11,17 @@ const EPHEMERAL_EVENT_TYPES = Object.freeze([
   "tool.progress",
   "subagent.tool.progress",
   "subagent.progress",
+  "subagent.response.progress",
+  "process.output",
 ]);
 
 const DEFAULT_COMPLETED_CONTEXT_GRACE_MS = 15 * 60 * 1000;
+const DEFAULT_RETAIN_UNACKNOWLEDGED_MS = 14 * 24 * 60 * 60 * 1000;
 const DEFAULT_RETAIN_OPERATIONS_MS = 14 * 24 * 60 * 60 * 1000;
 const DEFAULT_RETAIN_EVENTS_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_RETAIN_RESULTS_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_RETAINED_EVENT_RUNS = 200;
+const DEFAULT_MAX_RETAINED_RESULTS = 500;
 const DEFAULT_REBUILD_MIN_FREE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_REBUILD_FREE_RATIO = 0.25;
 const DEFAULT_REBUILD_FORCE_FREE_BYTES = 128 * 1024 * 1024;
@@ -69,22 +74,36 @@ function collectLiveChunkHashes(database) {
   return live;
 }
 
-function collectProtectedRunIds(database, keepRunIds = []) {
+function collectProtectedRunIds(database, keepRunIds = [], unacknowledgedCutoff = null) {
   const seeds = new Set(
     (Array.isArray(keepRunIds) ? keepRunIds : [])
       .map((id) => String(id || "").trim())
       .filter(Boolean),
   );
-  const rows = database
-    .prepare(
-      `SELECT run_id FROM runs
-       WHERE status IN ('running', 'paused')
-          OR (status IN ('failed', 'interrupted', 'blocked', 'partial', 'needs_input')
-              AND recovered_at IS NULL AND resumed_by_run_id = ''
-              AND (EXISTS (SELECT 1 FROM run_checkpoints WHERE run_checkpoints.run_id = runs.run_id)
-                   OR EXISTS (SELECT 1 FROM run_operations WHERE run_operations.run_id = runs.run_id)))`,
-    )
-    .all();
+  const rows = unacknowledgedCutoff
+    ? database
+        .prepare(
+          `SELECT run_id FROM runs
+           WHERE COALESCE(updated_at, started_at) > ?
+             AND (
+               status IN ('running', 'paused')
+               OR (status IN ('failed', 'interrupted', 'blocked', 'partial', 'needs_input')
+                   AND recovered_at IS NULL AND resumed_by_run_id = ''
+                   AND (EXISTS (SELECT 1 FROM run_checkpoints WHERE run_checkpoints.run_id = runs.run_id)
+                        OR EXISTS (SELECT 1 FROM run_operations WHERE run_operations.run_id = runs.run_id)))
+             )`,
+        )
+        .all(unacknowledgedCutoff)
+    : database
+        .prepare(
+          `SELECT run_id FROM runs
+           WHERE status IN ('running', 'paused')
+              OR (status IN ('failed', 'interrupted', 'blocked', 'partial', 'needs_input')
+                  AND recovered_at IS NULL AND resumed_by_run_id = ''
+                  AND (EXISTS (SELECT 1 FROM run_checkpoints WHERE run_checkpoints.run_id = runs.run_id)
+                       OR EXISTS (SELECT 1 FROM run_operations WHERE run_operations.run_id = runs.run_id)))`,
+        )
+        .all();
   for (const row of rows) seeds.add(row.run_id);
   if (!seeds.size) return seeds;
   const seedJson = JSON.stringify([...seeds]);
@@ -126,17 +145,28 @@ export function pruneRunJournalDatabase(database, options = {}) {
   const retainOperationsMs = Number.isFinite(options.retainOperationsMs)
     ? Math.max(0, options.retainOperationsMs)
     : DEFAULT_RETAIN_OPERATIONS_MS;
+  const retainUnacknowledgedMs = Number.isFinite(options.retainUnacknowledgedMs)
+    ? Math.max(0, options.retainUnacknowledgedMs)
+    : DEFAULT_RETAIN_UNACKNOWLEDGED_MS;
   const retainEventsMs = Number.isFinite(options.retainEventsMs)
     ? Math.max(0, options.retainEventsMs)
     : DEFAULT_RETAIN_EVENTS_MS;
+  const retainResultsMs = Number.isFinite(options.retainResultsMs)
+    ? Math.max(0, options.retainResultsMs)
+    : DEFAULT_RETAIN_RESULTS_MS;
   const maxRetainedEventRuns = Number.isFinite(options.maxRetainedEventRuns)
     ? Math.max(1, Math.floor(options.maxRetainedEventRuns))
     : DEFAULT_MAX_RETAINED_EVENT_RUNS;
-  const protectedIds = collectProtectedRunIds(database, options.keepRunIds);
+  const maxRetainedResults = Number.isFinite(options.maxRetainedResults)
+    ? Math.max(1, Math.floor(options.maxRetainedResults))
+    : DEFAULT_MAX_RETAINED_RESULTS;
+  const unacknowledgedCutoff = new Date(now - retainUnacknowledgedMs).toISOString();
+  const protectedIds = collectProtectedRunIds(database, options.keepRunIds, unacknowledgedCutoff);
   const protectedJson = JSON.stringify([...protectedIds]);
   const contextCutoff = new Date(now - completedContextGraceMs).toISOString();
   const operationsCutoff = new Date(now - retainOperationsMs).toISOString();
   const eventsCutoff = new Date(now - retainEventsMs).toISOString();
+  const resultsCutoff = new Date(now - retainResultsMs).toISOString();
   const ephemeralTypesJson = JSON.stringify(EPHEMERAL_EVENT_TYPES);
 
   const stats = {
@@ -147,6 +177,8 @@ export function pruneRunJournalDatabase(database, options = {}) {
     deletedEvidence: 0,
     deletedCheckpoints: 0,
     deletedOperations: 0,
+    deletedOldResults: 0,
+    deletedOldClarifications: 0,
     deletedOrphanChunks: 0,
     chunkGcSkipped: false,
     incrementalVacuumRan: false,
@@ -154,7 +186,7 @@ export function pruneRunJournalDatabase(database, options = {}) {
 
   database.exec("BEGIN IMMEDIATE");
   try {
-    // 1. Delete high-frequency ephemeral streaming/progress events for finished or superseded runs.
+    // 1. Delete high-frequency ephemeral streaming/progress events for non-protected runs.
     stats.deletedEphemeralEvents = Number(
       database
         .prepare(
@@ -163,32 +195,37 @@ export function pruneRunJournalDatabase(database, options = {}) {
              AND run_id NOT IN (SELECT value FROM json_each(?))
              AND run_id IN (
                SELECT run_id FROM runs
-               WHERE status = 'completed' OR resumed_by_run_id != '' OR recovered_at IS NOT NULL
+               WHERE status = 'completed'
+                  OR resumed_by_run_id != ''
+                  OR recovered_at IS NOT NULL
+                  OR COALESCE(updated_at, started_at) <= ?
              )`,
         )
-        .run(ephemeralTypesJson, protectedJson)?.changes || 0,
+        .run(ephemeralTypesJson, protectedJson, unacknowledgedCutoff)?.changes || 0,
     );
 
-    // 2. Prune recovery-only payloads for completed/superseded runs outside the grace window.
+    // 2. Prune recovery-only payloads for completed/superseded runs outside the grace window,
+    //    plus abandoned non-completed runs past the unacknowledged retention TTL.
     const pruneRecoveryWhere = `
       run_id NOT IN (SELECT value FROM json_each(?))
       AND run_id IN (
         SELECT run_id FROM runs
         WHERE (status = 'completed' AND COALESCE(completed_at, updated_at, started_at) <= ?)
            OR ((resumed_by_run_id != '' OR recovered_at IS NOT NULL) AND COALESCE(updated_at, started_at) <= ?)
+           OR COALESCE(updated_at, started_at) <= ?
       )`;
 
     stats.deletedContexts = Number(
-      database.prepare(`DELETE FROM run_contexts WHERE ${pruneRecoveryWhere}`).run(protectedJson, contextCutoff, contextCutoff)?.changes || 0,
+      database.prepare(`DELETE FROM run_contexts WHERE ${pruneRecoveryWhere}`).run(protectedJson, contextCutoff, contextCutoff, unacknowledgedCutoff)?.changes || 0,
     );
     stats.deletedEvidence = Number(
-      database.prepare(`DELETE FROM run_evidence WHERE ${pruneRecoveryWhere}`).run(protectedJson, contextCutoff, contextCutoff)?.changes || 0,
+      database.prepare(`DELETE FROM run_evidence WHERE ${pruneRecoveryWhere}`).run(protectedJson, contextCutoff, contextCutoff, unacknowledgedCutoff)?.changes || 0,
     );
     stats.deletedCheckpoints = Number(
-      database.prepare(`DELETE FROM run_checkpoints WHERE ${pruneRecoveryWhere}`).run(protectedJson, contextCutoff, contextCutoff)?.changes || 0,
+      database.prepare(`DELETE FROM run_checkpoints WHERE ${pruneRecoveryWhere}`).run(protectedJson, contextCutoff, contextCutoff, unacknowledgedCutoff)?.changes || 0,
     );
 
-    // 3. Prune old operation audit rows for ancient completed/superseded runs.
+    // 3. Prune old operation audit rows for ancient non-protected runs.
     stats.deletedOperations = Number(
       database
         .prepare(
@@ -196,14 +233,13 @@ export function pruneRunJournalDatabase(database, options = {}) {
            WHERE run_id NOT IN (SELECT value FROM json_each(?))
              AND run_id IN (
                SELECT run_id FROM runs
-               WHERE (status = 'completed' OR resumed_by_run_id != '' OR recovered_at IS NOT NULL)
-                 AND COALESCE(completed_at, updated_at, started_at) <= ?
+               WHERE COALESCE(completed_at, updated_at, started_at) <= ?
              )`,
         )
         .run(protectedJson, operationsCutoff)?.changes || 0,
     );
 
-    // 4. Trim bulky events on ancient completed runs beyond retention window/count,
+    // 4. Trim bulky events on ancient runs beyond retention window/count,
     //    preserving model-usage attempt events and terminal run.finished records.
     stats.deletedOldEvents = Number(
       database
@@ -213,20 +249,58 @@ export function pruneRunJournalDatabase(database, options = {}) {
              AND run_id NOT IN (SELECT value FROM json_each(?))
              AND run_id IN (
                SELECT run_id FROM runs
-               WHERE status = 'completed'
-                 AND EXISTS (SELECT 1 FROM run_results rr WHERE rr.run_id = runs.run_id)
-                 AND (
-                   COALESCE(completed_at, updated_at, started_at) <= ?
-                   OR run_id NOT IN (
+               WHERE (
+                 COALESCE(completed_at, updated_at, started_at) <= ?
+                 OR (
+                   status = 'completed'
+                   AND EXISTS (SELECT 1 FROM run_results rr WHERE rr.run_id = runs.run_id)
+                   AND run_id NOT IN (
                      SELECT run_id FROM runs
                      WHERE status = 'completed'
                      ORDER BY COALESCE(completed_at, updated_at, started_at) DESC
                      LIMIT ?
                    )
                  )
+               )
              )`,
         )
         .run(protectedJson, eventsCutoff, maxRetainedEventRuns)?.changes || 0,
+    );
+
+    // 4b. Prune ancient run_results (up to 2 MB each) beyond retention window AND count cap,
+    //     never deleting protected runs or recent results.
+    stats.deletedOldResults = Number(
+      database
+        .prepare(
+          `DELETE FROM run_results
+           WHERE run_id NOT IN (SELECT value FROM json_each(?))
+             AND completed_at <= ?
+             AND run_id NOT IN (
+               SELECT run_id FROM run_results
+               ORDER BY completed_at DESC
+               LIMIT ?
+             )`,
+        )
+        .run(protectedJson, resultsCutoff, maxRetainedResults)?.changes || 0,
+    );
+
+    // 4c. Prune orphaned user_clarifications when no active checkpoint references that scope key.
+    stats.deletedOldClarifications = Number(
+      database
+        .prepare(
+          `DELETE FROM user_clarifications
+           WHERE scope_key NOT IN (
+             SELECT json_extract(payload_json, '$.agents.clarification.key')
+             FROM run_checkpoints
+             WHERE json_valid(payload_json)
+               AND json_extract(payload_json, '$.agents.clarification.key') IS NOT NULL
+           )
+           AND NOT EXISTS (SELECT 1 FROM run_checkpoints WHERE NOT json_valid(payload_json))
+           AND json_valid(payload_json)
+           AND COALESCE(json_extract(payload_json, '$.retentionUpdatedAt'),
+               json_extract(payload_json, '$.questions[#-1].createdAt')) <= ?`,
+        )
+        .run(unacknowledgedCutoff)?.changes || 0,
     );
 
     // 5. Mark-and-sweep GC for orphan context_chunks (often 85%-98% of bloated DBs).
@@ -235,8 +309,11 @@ export function pruneRunJournalDatabase(database, options = {}) {
       let liveHashes = null;
       try {
         liveHashes = collectLiveChunkHashes(database);
-      } catch {
+      } catch (error) {
         stats.chunkGcSkipped = true;
+        stats.chunkGcReason = String(error?.message || "").startsWith("UNKNOWN_CONTEXT_FORMAT")
+          ? "unknown-format" : "corrupt-or-missing-context";
+        console.warn("[run-store] context chunk cleanup skipped:", stats.chunkGcReason);
       }
       if (liveHashes) {
         if (liveHashes.size === 0) {
@@ -264,8 +341,21 @@ export function pruneRunJournalDatabase(database, options = {}) {
   const metrics = databasePageMetrics(database);
   if (metrics.autoVacuum === 2 && metrics.freelistCount > 0) {
     database.exec("PRAGMA incremental_vacuum;");
-    try { database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
     stats.incrementalVacuumRan = true;
+  }
+  const anyDeleted =
+    stats.deletedEphemeralEvents > 0 ||
+    stats.deletedOldEvents > 0 ||
+    stats.deletedContexts > 0 ||
+    stats.deletedEvidence > 0 ||
+    stats.deletedCheckpoints > 0 ||
+    stats.deletedOperations > 0 ||
+    stats.deletedOldResults > 0 ||
+    stats.deletedOldClarifications > 0 ||
+    stats.deletedOrphanChunks > 0 ||
+    stats.incrementalVacuumRan;
+  if (anyDeleted) {
+    try { database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
   }
 
   return { ...stats, metrics: databasePageMetrics(database) };

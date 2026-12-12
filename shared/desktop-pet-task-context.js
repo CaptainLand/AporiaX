@@ -20,7 +20,7 @@ export function recentPetTaskSummaries(tasks, scope) {
     const messages = Array.isArray(task?.messages) ? task.messages : [];
     for (let index = messages.length - 1; index >= 0; index--) {
       const message = messages[index];
-      if (message?.role !== "assistant" || !terminal.has(message.status) ||
+      if (message?.role !== "assistant" || message.supersededByRetryId || !terminal.has(message.status) ||
           (scope === "completed" && message.status !== "completed")) continue;
       const ended = message.completedAt || message.anchor?.completedAt;
       if (!ended || !Number.isFinite(Date.parse(ended))) continue;

@@ -32,6 +32,7 @@ export const SANDBOX_PIDS_LIMIT = 256;
 const MAX_SANDBOX_OUTPUT_CHARS = 80_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const PREPARE_TIMEOUT_MS = 15 * 60_000;
+import { pruneLocalSandboxDirectory } from "./storage/disk-retention.js";
 const LOCAL_SANDBOX_DIRECTORY = "aporiax-local-sandbox";
 export function localSandboxSnapshotLimits() {
   const builder = builderSnapshotLimits();
@@ -804,8 +805,13 @@ export function localSandboxRootPath(baseDirectory) {
 async function createLocalSandboxDirectory(baseDirectory) {
   const localSandboxRoot = localSandboxRootPath(baseDirectory);
   await mkdir(localSandboxRoot, { recursive: true });
-  const retained = (await readdir(localSandboxRoot, { withFileTypes: true })).filter((item) => item.isDirectory() && !item.name.startsWith("."));
-  if (retained.length >= 20) throw new Error(`Safe sandbox has 20 retained/active snapshots. Review and clean recovery folders before continuing: ${localSandboxRoot}`);
+  let retained = (await readdir(localSandboxRoot, { withFileTypes: true })).filter((item) => item.isDirectory() && !item.name.startsWith("."));
+  if (retained.length >= 12) {
+    await pruneLocalSandboxDirectory(localSandboxRoot, { maxRetained: 6 }).catch(() => {});
+    retained = (await readdir(localSandboxRoot, { withFileTypes: true })).filter((item) => item.isDirectory() && !item.name.startsWith("."));
+  }
+  // Active and unresolved recovery directories are not disposable. The
+  // existing free-space check below governs new copies, not a directory count.
   return mkdtemp(join(localSandboxRoot, `${process.pid}-`));
 }
 

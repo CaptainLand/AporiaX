@@ -182,6 +182,8 @@ export function ExternalControlPanel({ onClose, initialRunId = "" }) {
   const [busy, setBusy] = useState(false);
   const [issued, setIssued] = useState(null);
   const [signal, setSignal] = useState(0);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef(0);
   const dialogRef = useRef(null);
   const closeRef = useRef(onClose);
   const issuedRef = useRef(null);
@@ -189,6 +191,22 @@ export function ExternalControlPanel({ onClose, initialRunId = "" }) {
   const loading = useRef(false);
   const acting = useRef(false);
   closeRef.current = onClose;
+  const requestClose = useCallback(() => {
+    setClosing(current => {
+      if (current) return current;
+      if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+        closeRef.current();
+        return false;
+      }
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = 0;
+        closeRef.current();
+      }, 135);
+      return true;
+    });
+  }, []);
+  const requestCloseRef = useRef(requestClose);
+  requestCloseRef.current = requestClose;
   issuedRef.current = issued;
   const refresh = useCallback(async () => {
     if (loading.current || !mounted.current) return;
@@ -206,7 +224,7 @@ export function ExternalControlPanel({ onClose, initialRunId = "" }) {
     const unsubscribe = window.desktop?.control?.subscribe?.(() => { clearTimeout(eventTimer); eventTimer = setTimeout(() => void refresh(), 200); });
     const poll = setInterval(() => void refresh(), 6000);
     const keydown = event => {
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeRef.current(); }
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); requestCloseRef.current(); }
       if (event.key === "Tab") {
         const elements = [...(dialogRef.current?.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), summary, [tabindex="0"]') || [])].filter(element => element.getClientRects().length);
         const first = elements[0], last = elements.at(-1);
@@ -215,7 +233,7 @@ export function ExternalControlPanel({ onClose, initialRunId = "" }) {
       }
     };
     document.addEventListener("keydown", keydown, true);
-    return () => { mounted.current = false; issuedRef.current = null; clearTimeout(eventTimer); clearInterval(poll); if (typeof unsubscribe === "function") unsubscribe(); document.removeEventListener("keydown", keydown, true); previous?.focus?.(); };
+    return () => { mounted.current = false; issuedRef.current = null; if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current); clearTimeout(eventTimer); clearInterval(poll); if (typeof unsubscribe === "function") unsubscribe(); document.removeEventListener("keydown", keydown, true); previous?.focus?.(); };
   }, [refresh]);
   useEffect(() => { if (initialRunId) { setTab("runs"); setRunId(initialRunId); } }, [initialRunId]);
   useEffect(() => { if (!runId && snapshot?.runs?.length) setRunId(snapshot.runs[0].runId); }, [snapshot, runId]);
@@ -228,9 +246,9 @@ export function ExternalControlPanel({ onClose, initialRunId = "" }) {
   };
   const create = input => mutate(async () => { const value = await controlRequest("createClient", input); if (mounted.current) { setIssued(value); setTimeout(() => dialogRef.current?.querySelector(".control-issued")?.scrollIntoView({ behavior: "smooth", block: "nearest" }), 0); } });
   const runs = snapshot?.runs || [];
-  return <div className="control-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+  return <div className="control-backdrop" data-closing={closing ? "true" : undefined} role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) requestClose(); }}>
     <section ref={dialogRef} className="external-control-panel" role="dialog" aria-modal="true" aria-labelledby="external-control-title" tabIndex={-1}>
-      <header className="control-header"><div className="control-title-icon"><Link2 size={23} /></div><div><h2 id="external-control-title">{tr("外部连接", "External connections")}</h2><p>{tr("让其他 Harness 使用 AporiaX 的代理与本地工作区。", "Let other Harnesses use AporiaX agents and local workspaces.")}</p></div><IconButton label={tr("关闭外部连接", "Close external connections")} onClick={onClose}><X size={19} /></IconButton></header>
+      <header className="control-header"><div className="control-title-icon"><Link2 size={23} /></div><div><h2 id="external-control-title">{tr("外部连接", "External connections")}</h2><p>{tr("让其他 Harness 使用 AporiaX 的代理与本地工作区。", "Let other Harnesses use AporiaX agents and local workspaces.")}</p></div><IconButton label={tr("关闭外部连接", "Close external connections")} onClick={requestClose}><X size={19} /></IconButton></header>
       <nav className="control-tabs" aria-label={tr("外部连接页面", "External connection pages")}><button type="button" aria-current={tab === "connections" ? "page" : undefined} onClick={() => setTab("connections")}><Link2 size={15} />{tr("连接管理", "Connections")}</button><button type="button" aria-current={tab === "runs" ? "page" : undefined} onClick={() => setTab("runs")}><Activity size={15} />{tr("外部任务", "External tasks")}<span>{runs.length}</span></button><IconButton label={tr("刷新外部连接", "Refresh external connections")} onClick={() => { setError(""); void refresh(); }}><RefreshCw size={15} /></IconButton></nav>
       {error && <p role="alert" className="control-error control-global-error">{error}</p>}
       {!snapshot ? <div className="control-loading">{error ? <button type="button" className="control-button" onClick={() => { setError(""); void refresh(); }}>{tr("重试连接", "Retry connection")}</button> : <><LoaderCircle className="spin" size={21} /><p>{tr("正在连接本地服务…", "Connecting to the local service…")}</p></>}</div> : tab === "connections" ? <div className="control-scroll">

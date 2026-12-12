@@ -8,6 +8,8 @@ import { saveRuntimeContext, executeDurableTool } from "./durable-run.js";
 import { withLocalControlWorkspace } from "../control/policy.js";
 import { inspectCheckpointFile } from './checkpoint-files.js';
 import { hashFile } from '../storage/file-state.js';
+import { tmpdir } from 'node:os';
+import { removeOwnedWorktree } from '../storage/disk-retention.js';
 
 async function checkpointBytes(patch, side, workspaceRoot) {
   if (patch[`${side}Missing`]) return null;
@@ -111,6 +113,18 @@ export async function runIsolatedBuilder(options, execute) {
     session.activeWorktree = null;
     await persist(result.status, result);
     mayClose = true;
+    if (result.status === "completed" && result.integrated && session.recoveryWorktrees?.length) {
+      const retained = [];
+      for (const path of new Set(session.recoveryWorktrees)) {
+        try {
+          const base = dirname(path);
+          const marker = JSON.parse(await readFile(resolve(base, "owner.json"), "utf8"));
+          if (marker.sourcePath !== workspaceRoot || resolve(base, "workspace") !== path ||
+              !await removeOwnedWorktree(tmpdir(), base, workspaceRoot, true)) retained.push(path);
+        } catch (err) { if (err.code !== "ENOENT") retained.push(path); }
+      }
+      session.recoveryWorktrees = retained;
+    }
     options.emit({ ...(terminalEvent || {}), type: result.status === "interrupted" ? "subagent.cancelled" : "subagent.completed",
       agentId, role: input.role || 'builder', status: result.status, summary: result.summary, integrated: result.integrated });
     return result;

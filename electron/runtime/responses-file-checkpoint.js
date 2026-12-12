@@ -77,25 +77,27 @@ export async function checkpointResponsesFileWrites({ conversation, changes, est
   const originals = [], projected = [];
   for (let i = 0; i < conversation.length; i++) {
     const message = conversation[i], group = groups.get(i);
-    if (!group && !message.aporiaNative && !message.aporiaContinuation && !message.reasoning_content) {
+    if (!group || !group.calls.some(call => writes.has(call.id))) {
       projected.push(message);
       continue;
     }
-    if (message.role !== 'assistant') return null;
+    // Only a touched batch needs a new native phase. Its signed payload
+    // contains the original arguments, so never mutate or replay it partially.
     const { tool_calls, aporiaNative, aporiaContinuation, reasoning_content, ...publicMessage } = message;
-    originals.push({ index: i, message });
-    if (publicMessage.content) projected.push(publicMessage);
-    if (!group) continue;
+    const remaining = group.calls.filter(call => !writes.has(call.id));
+    if (remaining.length) {
+      projected.push({ ...publicMessage, tool_calls: remaining });
+      projected.push(...conversation.slice(i + 1, group.end + 1).filter(m => !writes.has(m.tool_call_id)));
+    } else if (publicMessage.content) projected.push(publicMessage);
     for (const call of group.calls) {
       const write = writes.get(call.id);
-      const action = { tool: call.function?.name, callId: call.id };
-      const content = write
-        ? `${HISTORY_LABEL}\n${JSON.stringify(action)}\nCompleted write receipt: ${JSON.stringify(write)}. This confirms the recorded file write, not verification. Read the current file if its contents are needed; do not repeat the write to recover its payload.`
-        : `${HISTORY_LABEL}\n${JSON.stringify({ ...action, recordedArguments: call.function?.arguments ?? '{}', recordedResult: group.receipts.get(call.id).content })}`;
-      // Never upgrade old tool data to the API's user role. Quote it as values in an assistant history entry.
+      if (!write) continue;
+      const action = { tool: call.function.name, callId: call.id };
+      const content = `${HISTORY_LABEL}\n${JSON.stringify(action)}\nCompleted write receipt: ${JSON.stringify(write)}. This confirms the recorded file write, not verification. Read the current file if its contents are needed; do not repeat the write to recover its payload.`;
       projected.push({ role: 'assistant', content, aporiaSource: 'harness' });
     }
-    while (i < group.end) originals.push({ index: ++i, message: conversation[i] });
+    for (let index = i; index <= group.end; index++) originals.push({ index, message: conversation[index] });
+    i = group.end;
   }
   const estimatedTokensAfter = estimateTokens(projected);
   const savedTokens = estimatedTokensBefore - estimatedTokensAfter;

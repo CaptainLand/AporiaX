@@ -176,7 +176,7 @@ export function normalizeProviderModels(models, vendor) {
   const values = Array.isArray(models) ? models : [];
   const seen = new Set();
   const normalized = [];
-  for (const input of values.slice(0, 200)) {
+  for (const input of values.slice(0, 5000)) {
     const modelId = String(
       typeof input === "string" ? input : input?.id || "",
     ).trim();
@@ -222,7 +222,7 @@ export function normalizeProviderModels(models, vendor) {
       ...(Number.isSafeInteger(source.maxOutputTokens) && source.maxOutputTokens >= 256 && source.maxOutputTokens <= 128000 ? { maxOutputTokens: source.maxOutputTokens } : {}),
       contextWindow:
         Number.isFinite(Number(source.contextWindow)) &&
-        Number(source.contextWindow) >= 32_000
+        Number(source.contextWindow) >= 2048
           ? Math.min(2_000_000, Math.floor(Number(source.contextWindow)))
           : inferModelContextWindow(modelId, vendor),
     });

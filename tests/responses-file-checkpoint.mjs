@@ -116,7 +116,12 @@ try {
   assert(sentText(after.bodies[3]).includes('Completed write receipt'));
   const historyItems = after.bodies[3].input.filter(item => item.content?.some?.(part =>
     part.text?.startsWith('AporiaX local tool history')));
-  assert.equal(historyItems.length, 3);
+  assert.equal(historyItems.length, 2);
+  for (const type of ['function_call','function_call_output']) {
+    const discoverItem = body => body.input.find(item => item.type === type && item.call_id === 'discover');
+    assert(discoverItem(before.bodies[3]));
+    assert.deepEqual(discoverItem(after.bodies[3]), discoverItem(before.bodies[3]));
+  }
   assert(historyItems.every(item => item.role === 'assistant'), 'recorded tool data is not reissued as a user message');
   assert.deepEqual(after.bodies[4].input.slice(0, after.bodies[3].input.length), after.bodies[3].input,
     'subsequent verification appends to the new phase, preserving its prefix');

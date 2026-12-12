@@ -919,7 +919,7 @@ export class AporiaXMcpRuntime {
 
   // Local native evidence shares the task-owned pager. No MCP server is called,
   // no user path is accepted, and Builder-only tool sets remain unchanged.
-  async retainNativeResult(result, { archiveAbove = 16_000, projectArchived } = {}) {
+  async retainNativeResult(result, { archiveAbove = 8_000, projectArchived } = {}) {
     if (this.#permissionMode === "builder-write" || !this.#resultStore.persistent ||
         !result || typeof result !== "object" || result.resultRef) return result;
     const text = JSON.stringify(result);
@@ -929,7 +929,6 @@ export class AporiaXMcpRuntime {
     if (!resultRef) {
       try { resultRef = await this.#resultStore.put(text); }
       catch (error) {
-        if (!projectArchived) throw error;
         // Optional receipt compression must not turn a completed command into a failure.
         return result;
       }
@@ -943,14 +942,14 @@ export class AporiaXMcpRuntime {
   async #modelResult(result) {
     const text = JSON.stringify(result) ?? "null";
     const compacted = compactMcpResult(result);
-    if (text.length <= 24_000 && JSON.stringify(compacted) === text) return compacted;
+    if (text.length <= 12_000 && JSON.stringify(compacted) === text) return compacted;
     let resultRef = null;
     let storageError;
     try { resultRef = await this.#resultStore.put(text); }
     catch (error) { storageError = String(error?.message || error); }
     return {
       ...(typeof result?.isError === "boolean" ? { isError: result.isError } : {}),
-      content: [{ type: "text", text: `${text.slice(0, 12_000)}\n[MCP result preview; full JSON is ${text.length} characters]` }],
+      content: [{ type: "text", text: `${text.slice(0, 8_000)}\n[MCP result preview; full JSON is ${text.length} characters]` }],
       truncated: true, resultRef,
       ...(storageError ? { storageError, warning: "The original tool completed but its full result could not be saved. Do not repeat a side-effecting action just to retrieve output." } : {}),
     };

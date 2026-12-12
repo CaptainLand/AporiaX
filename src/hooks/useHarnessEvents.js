@@ -41,7 +41,8 @@ export function useHarnessEvents({
     // long conversations where Markdown and historical turns are also present.
     // Buffer only presentation deltas for one short frame; the Provider stream
     // itself remains unthrottled and the final Harness result is unchanged.
-    const STREAM_FLUSH_MS = 24;
+    const STREAM_FLUSH_MS = 50;
+    let lastDeltaLength = 0;
     const pendingDeltas = new Map();
     let streamFlushTimer = null;
 
@@ -54,10 +55,11 @@ export function useHarnessEvents({
         for (const [runId, delta] of batch) {
           const bufferedRun = runsRef.current.get(runId);
           if (!bufferedRun || !delta) continue;
-          next = updateRunAssistant(next, bufferedRun, (message) => ({
-            ...message,
-            content: `${message.content || ""}${delta}`,
-          }));
+          next = updateRunAssistant(next, bufferedRun, message => {
+            const content = (message.content || "") + delta;
+            lastDeltaLength = content.length;
+            return { ...message, content };
+          });
         }
         return next;
       }, { type: "stream.delta.flush", batchSize: batch.length });
@@ -68,7 +70,7 @@ export function useHarnessEvents({
       streamFlushTimer = window.setTimeout(() => {
         streamFlushTimer = null;
         flushPendingDeltas();
-      }, STREAM_FLUSH_MS);
+      }, Math.min(200, STREAM_FLUSH_MS + Math.floor(lastDeltaLength / 300)));
     };
 
     const discardPendingDelta = (runId) => {
@@ -117,8 +119,14 @@ export function useHarnessEvents({
       if (event.type === 'agent.roles.changed') window.dispatchEvent(new CustomEvent('aporiax:roles-updated', { detail: event }));
       const run = runsRef.current.get(event.runId);
       if (!run) return;
+      run.journaled = true;
+      if (event.type === "run.journaled") return;
       if (event.type.startsWith('subagent.') && event.agentId) setTasks(current => updateRunAssistant(current, run,
-        message => ({ ...message, runId: event.runId, subagents: applyProfessionalAgentEvent(message.subagents, event) })));
+        message => {
+          const previous = message.subagents || [];
+          const subagents = applyProfessionalAgentEvent(previous, event);
+          return subagents === previous ? message : { ...message, runId: event.runId, subagents };
+        }));
       if (event.type === "clarification.required" || event.type === "clarification.updated") {
         flushPendingDeltas();
         setTasks(current => updateRunAssistant(current, run, message => ({ ...message, clarifications: event.questions || [] })));
@@ -205,26 +213,6 @@ export function useHarnessEvents({
       if (event.type === "steering.applied") {
         flushPendingDeltas();
         setTasks((current) => splitSteeredReply(current, run, event));
-        const messageIds = new Set(event.messageIds || []);
-        setTasks((current) =>
-          current.map((task) =>
-            task.id === run.taskId
-              ? {
-                  ...task,
-                  messages: task.messages.map((message) =>
-                    messageIds.has(message.id)
-                      ? {
-                          ...message,
-                          queued: false,
-                          steeringStatus: "applied",
-                          appliedAt: new Date().toISOString(),
-                        }
-                      : message,
-                  ),
-                }
-              : task,
-          ),
-        );
         setRunStatus({
           title: tr("新要求已接入当前任务", "Guidance applied to the current task"),
           detail: tr(

@@ -91,7 +91,7 @@ export class HarnessEventBus {
   }
 
   #remember(event) {
-    if (!this.#maxHistory) return;
+    if (!this.#maxHistory || ["witness.updated", "response.delta", "subagent.response.delta", "process.output", "response.progress", "subagent.response.progress"].includes(event.type)) return;
     this.#history.push(event);
     if (this.#history.length >= this.#maxHistory * 2) {
       this.#history = this.#history.slice(-this.#maxHistory);

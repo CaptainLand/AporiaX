@@ -48,6 +48,10 @@ try {
     globalThis.fetch = async (url, options) => {
       assert(String(url).startsWith(provider.baseUrl), `Unexpected external request: ${url}`);
       const body = JSON.parse(options.body), names = toolsOf(body);
+      if (!modelCalls && scenario !== 'disabled' && !body.messages.some(m => m.role === 'tool')) {
+        assert(names.has('enable_task_tools'));
+        return call('discover', 'enable_task_tools', { groups: scenario === 'search-fetch' ? ['web_search','browser'] : ['web_search'] });
+      }
       modelCalls++;
       assert.equal(names.has('web_search'), scenario !== 'disabled');
       assert.equal(names.has('web_fetch'), scenario !== 'disabled');

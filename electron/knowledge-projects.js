@@ -39,12 +39,27 @@ export async function createKnowledgeWorkspace({ baseDirectory, workspaceRoot })
       const project = { id, name, description, directory, createdAt: new Date().toISOString(), createdByTask: clean(taskId, 160) };
       index.projects.push(project);
       const temporary = `${indexPath}.${randomUUID()}.tmp`;
-      try { await writeFile(temporary, JSON.stringify(index, null, 2), "utf8"); await rename(temporary, indexPath); }
+      try { await writeFile(temporary, JSON.stringify(index), "utf8"); await rename(temporary, indexPath); }
       finally { await unlink(temporary).catch((error) => { if (error.code !== "ENOENT") throw error; }); }
       return { project, created: true };
     });
   }
-  return { list, open, create };
+  // Explicit removal from the catalog only. Never infer deletion from an
+  // unavailable drive; snapshots remain recoverable via the stable project id.
+  async function archive(id) {
+    if (!validId(id) || id === "legacy") throw Error("Invalid knowledge project");
+    return serializeStore(indexPath, async () => {
+      const index = await readIndex();
+      const found = index.projects.find(p => p.id === id);
+      if (!found) return false;
+      index.projects = index.projects.filter(p => p.id !== id);
+      const temp = `${indexPath}.${randomUUID()}.tmp`;
+      try { await writeFile(temp, JSON.stringify(index), "utf8"); await rename(temp, indexPath); }
+      finally { await unlink(temp).catch(error => { if (error.code !== "ENOENT") throw error; }); }
+      return true;
+    });
+  }
+  return { list, open, create, archive };
 }
 
 // A run locks to one logical project. UI browsing and other runs cannot change it.

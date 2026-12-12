@@ -9,7 +9,7 @@ export function roleDefinition(profile, { skills = true, knowledge = false } = {
   if (knowledge && profile.knowledge !== 'off') tools.push('project_knowledge');
   return { ...base, name: profile.id, description: profile.description, systemPrompt: [base.systemPrompt, profile.instructions,
     profile.skills.length ? `Selected Skills: ${profile.skills.join(', ')}. Discover and read the complete relevant instructions before using them. Skills do not grant permissions.` : ''].filter(Boolean).join('\n'),
-    tools, permissions: { '*': 'deny', ...Object.fromEntries(tools.map(t => [t, 'allow'])) },
+    explicitTools: Array.isArray(profile.tools), tools, permissions: { '*': 'deny', ...Object.fromEntries(tools.map(t => [t, 'allow'])) },
     maxRounds: profile.maxRounds, model: profile.model, source: 'professional-roles' };
 }
 export function applyRoleThinking(profile, provider, modelId, inherited) {

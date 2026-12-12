@@ -448,6 +448,7 @@ export class BuilderWorkspaceManager {
       } else hasHead = await ensureGitWorkspace(workspaceRoot);
       await captureScope(workspaceRoot, scopes, this.#limits, true, signal);
       baseDirectory = await mkdtemp(join(tmpdir(), "aporiax-builder-"));
+      await writeFile(join(baseDirectory, "owner.json"), JSON.stringify({ pid: process.pid, sourcePath: workspaceRoot }), { flag: "wx" });
       worktreeRoot = join(baseDirectory, "workspace");
       if (hasHead) { await runGit(
         ["worktree", "add", "--detach", worktreeRoot, "HEAD"],

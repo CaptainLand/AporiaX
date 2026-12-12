@@ -13,7 +13,7 @@
     "url": "https://github.com/CaptainLand/AporiaX/issues"
   },
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "main": "electron/main-v2.js",
   "scripts": {
@@ -184,8 +184,14 @@
     "copyright": "Copyright © 2026 SeaLandX",
     "asar": true,
     "asarUnpack": [
+      "package.json",
       "electron/library/curated/maimai-b50-roast/**/*",
       "electron/ocr/**/*",
+      "electron/run-store*.js",
+      "electron/context-chunks.js",
+      "electron/runtime/durable-run.js",
+      "electron/runtime/token-usage.js",
+      "electron/runtime/witness-*.js",
       "node_modules/tesseract.js/**/*",
       "node_modules/tesseract.js-core/**/*",
       "node_modules/@napi-rs/**/*",
@@ -232,6 +238,7 @@
       "docs/RELEASE_NOTES_v1.0.17.md",
       "docs/RELEASE_NOTES_v1.0.18.md",
       "docs/RELEASE_NOTES_v1.1.0.md",
+      "docs/RELEASE_NOTES_v1.1.1.md",
       "config/cloud-endpoints.json",
       "shared/**/*",
       "docs/LOCAL_CONTROL.md"

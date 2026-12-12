@@ -137,10 +137,29 @@ export function compileProviderWire(provider, body) {
   const manual = !profile?.thinkingAlwaysOn && provider.anthropicThinking === "manual";
   const budget = provider.thinkingBudget ?? 2048;
   if (thinking && manual && (!Number.isSafeInteger(budget) || budget < 1024 || budget >= max)) throw invalid("ANTHROPIC_THINKING_BUDGET_INVALID");
+  // Add up to 3 Anthropic ephemeral cache breakpoints (limit is 4):
+  // system tail, tools tail, and latest user message tail (never mutate signed assistant blocks).
+  const cachedSystem = system.length
+    ? [...system.slice(0, -1), { ...system.at(-1), cache_control: { type: "ephemeral" } }]
+    : [];
+  const cachedTools = tools.length
+    ? [...tools.slice(0, -1), { ...tools.at(-1), cache_control: { type: "ephemeral" } }]
+    : [];
+  const cachedMessages = nativeMessages.map((msg) => ({ ...msg }));
+  for (let i = cachedMessages.length - 1; i >= 0; i -= 1) {
+    if (cachedMessages[i].role === "user" && Array.isArray(cachedMessages[i].content) && cachedMessages[i].content.length) {
+      const blocks = cachedMessages[i].content;
+      cachedMessages[i] = {
+        ...cachedMessages[i],
+        content: [...blocks.slice(0, -1), { ...blocks.at(-1), cache_control: { type: "ephemeral" } }],
+      };
+      break;
+    }
+  }
   return { protocol, binding, url: `${endpoint}/messages`,
     headers: { "anthropic-version": "2023-06-01", ...(provider.apiKey ? { "x-api-key": provider.apiKey } : {}) },
-    body: { model: body.model, messages: nativeMessages, ...(system.length ? { system } : {}), stream: true, max_tokens: max,
-      ...(tools.length ? { tools, tool_choice: choice && !["auto", "none", "required"].includes(choice) ? { type: "tool", name: choice } : { type: choice === "required" ? "any" : choice || "auto" } } : {}),
+    body: { model: body.model, messages: cachedMessages, ...(cachedSystem.length ? { system: cachedSystem } : {}), stream: true, max_tokens: max,
+      ...(cachedTools.length ? { tools: cachedTools, tool_choice: choice && !["auto", "none", "required"].includes(choice) ? { type: "tool", name: choice } : { type: choice === "required" ? "any" : choice || "auto" } } : {}),
       ...(thinking ? manual ? { thinking: { type: "enabled", budget_tokens: budget } }
         : { thinking: { type: "adaptive" }, output_config: { effort: body.reasoning_effort || profile?.defaultEffort || "high" } } : {}) } };
 }

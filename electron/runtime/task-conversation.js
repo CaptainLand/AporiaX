@@ -14,12 +14,33 @@ export function isHumanMessage(message) {
   return message?.role === "user" && !["harness", "retrieval", "delegation"].includes(message.aporiaSource);
 }
 
+export const INTERNAL_MESSAGE_FIELDS = Object.freeze([
+  "aporiaSource",
+  "aporiaPinned",
+  "aporiaSupersededBy",
+  "aporiaTaskBrief",
+  "aporiaContinuation",
+  "aporiaRollingContext",
+  "aporiaHistoryIndex",
+  "aporiaCurrentRequest",
+  "aporiaBrowserEvidence",
+  "aporiaHistoryVisual",
+  "aporiaDeliveryTail",
+  "aporiaHistoryImages",
+  "aporiaOutputContinuation",
+  "aporiaUnreadRequirements",
+  "aporiaRequirementIds",
+]);
+export const INTERNAL_MESSAGE_FIELD_SET = new Set(INTERNAL_MESSAGE_FIELDS);
+
 export function providerMessages(messages) {
   return (messages || []).map((message, index) => {
     if (!message || typeof message !== "object") throw invalidMessage(index, "missing message");
-    const { aporiaSource, aporiaPinned, aporiaSupersededBy, aporiaTaskBrief, aporiaContinuation,
-      aporiaRollingContext, aporiaHistoryIndex, aporiaCurrentRequest, aporiaBrowserEvidence, aporiaHistoryVisual,
-      aporiaOutputContinuation, aporiaUnreadRequirements, ...wire } = message;
+    const aporiaSupersededBy = message.aporiaSupersededBy;
+    const wire = {};
+    for (const [key, value] of Object.entries(message)) {
+      if (!INTERNAL_MESSAGE_FIELD_SET.has(key)) wire[key] = value;
+    }
     // Tool-only assistant messages may omit text. Tool receipts may not: an
     // undefined property disappears entirely when the request is serialized.
     if (wire.role === "assistant" && wire.content === undefined && wire.tool_calls?.length) wire.content = null;

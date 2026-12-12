@@ -435,16 +435,18 @@ export function buildWitnessRouteBlocks(run, language = "zh-CN") {
 }
 
 export function updateRunAssistant(tasks, run, updater) {
-  return tasks.map((task) =>
-    task.id === run.taskId
-      ? {
-          ...task,
-          messages: task.messages.map((message) =>
-            message.id === run.assistantId ? updater(message) : message,
-          ),
-        }
-      : task,
-  );
+  const index = tasks.findIndex(task => task.id === run.taskId);
+  if (index < 0) return tasks;
+  const task = tasks[index];
+  const pos = task.messages.findIndex(message => message.id === run.assistantId);
+  if (pos < 0) return tasks;
+  const next = updater(task.messages[pos]);
+  if (next === task.messages[pos]) return tasks;
+  const messages = task.messages.slice();
+  messages[pos] = next;
+  const result = tasks.slice();
+  result[index] = { ...task, messages };
+  return result;
 }
 
 export function closeRunningRouteEntries(route, finishedAt) {
@@ -456,25 +458,15 @@ export function closeRunningRouteEntries(route, finishedAt) {
 }
 
 function markRecoveredAttempts(entries) {
-  return entries.map((entry, index) => {
-    if (!["failed", "retry"].includes(entry.status) || !entry.tool) {
-      return entry;
-    }
-    const recovered = entries
-      .slice(index + 1)
-      .some(
-        (candidate) =>
-          candidate.tool === entry.tool &&
-          ["completed", "recovered"].includes(candidate.status),
-      );
-    return recovered
-      ? {
-          ...entry,
-          status: "recovered",
-          detail: entry.detail || "后续重试已成功",
-        }
-      : entry;
-  });
+  const completed = new Set(), result = entries.slice();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (!entry.tool) continue;
+    if (["completed", "recovered"].includes(entry.status)) completed.add(entry.tool);
+    else if (completed.has(entry.tool) && ["failed", "retry"].includes(entry.status))
+      result[i] = { ...entry, status: "recovered", detail: entry.detail || "后续重试已成功" };
+  }
+  return result;
 }
 
 export function enrichRouteEntries(route, steps, result) {

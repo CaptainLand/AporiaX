@@ -45,7 +45,7 @@ assert.equal(JSON.stringify(huge), beforeHuge, "never partially corrupt a reques
 const guard = new ToolProgressGuard();
 const observation = { tool: "search_text", input: { query: "same" }, result: { matches: [] }, version: "v1" };
 for (let i = 1; i <= 5; i++) assert.equal(Boolean(guard.observe(observation)), i === 3);
-assert.match(guard.observe(observation), /Change strategy/);
+assert.match(guard.observe(observation), /exact action is temporarily suppressed; other tools and independent teammates continue/);
 assert.equal(guard.observe({ ...observation, version: "v2" }), null);
 guard.reset();
 for (let i = 0; i < 100; i++) assert.equal(guard.observe({ ...observation, tool: "read_process" }), null, "legitimate managed process polling is not repeated evidence work");
@@ -119,7 +119,7 @@ try {
   const visible = [];
   await runtime.start({ runId: "batch-test", onEvent: (event) => visible.push(event), execute: async ({ emit }) => {
     for (let i = 0; i < 40; i++) emit({ type: "response.delta", delta: String(i) });
-    assert.equal(visible.length, 40, "UI events must not wait for batching");
+    assert.equal(visible.filter(e => e.type === "response.delta").length, 40, "UI events must not wait for batching");
     await saveRuntimeCheckpoint({ scopeId: "batch-test", phase: "before-model" });
     const recovery = await getRunRecoveryContext(directory, "batch-test");
     assert.equal(recovery.events.filter((event) => event.type === "response.delta").length, 40, "checkpoint flushes all earlier output");

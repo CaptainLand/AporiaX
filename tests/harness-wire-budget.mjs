@@ -81,7 +81,7 @@ test('Agent chooses whether to fetch scoped tools and history, with no classifie
         assert(!b.messages.find(m=>m.tool_call_id==='old-image').content.includes('base64'));
         return ask('old-text','read_conversation_history',{message_index:2});
       }
-      assert.deepEqual(images(b),[currentImage]);
+      assert.deepEqual(images(b),[currentImage,oldImage], 'materialized history remains stable while within budget');
       assert.equal(JSON.parse(b.messages.find(m=>m.tool_call_id==='old-text').content).text,oldOrdinary);
       return {content:'Compared the available images.'};
     }, {provider:vision,messages:[

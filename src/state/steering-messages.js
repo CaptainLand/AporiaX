@@ -1,3 +1,17 @@
+export function queueUnconsumedGuidance(tasks, taskId, runId, { queue = true } = {}) {
+  const pending = m => m.steeringRunId === runId && m.steeringStatus === 'pending' && !m.queued;
+  const task = tasks.find(t => t.id === taskId);
+  if (!task?.messages.some(pending)) return tasks;
+  return tasks.map(t => t !== task ? t : { ...t, messages: t.messages.map(m =>
+    pending(m) ? { ...m, ...(queue ? { queued: true, queuedAt: m.createdAt } : {}), steeringStatus: 'failed' } : m) });
+}
+
+export function adoptPendingSteering(messages, nextRunId) {
+  if (!nextRunId || !Array.isArray(messages)) return messages;
+  return messages.map(m => m?.role === 'user' && m.steeringStatus === 'pending' && !m.queued
+    ? { ...m, steeringRunId: nextRunId } : m);
+}
+
 // Keep the live assistant id stable for completion, recovery and tool events.
 export function splitSteeredReply(tasks, run, event) {
   const ids = new Set(event.messageIds || []);
@@ -19,7 +33,7 @@ export function splitSteeredReply(tasks, run, event) {
         });
         continue;
       }
-      messages.push(ids.has(message.id) ? { ...message, steeringStatus: "applied", queued: false } : message);
+      messages.push(ids.has(message.id) ? { ...message, steeringStatus: "applied", queued: false, appliedAt: event.timestamp || new Date().toISOString() } : message);
       if (message.id === last.id) messages.push({
         ...active, content: "", progressUpdates: [],
         // Run metadata and sourceUserId deliberately remain attached to the original turn.
