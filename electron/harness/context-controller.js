@@ -1,4 +1,5 @@
 import {
+  resolveContextWindowTokens,
   compactConversationForRequest,
   createTokenAccounting,
   estimateConversationTokens,
@@ -15,7 +16,7 @@ export class HarnessContextController {
   #eventBus;
 
   constructor({ contextWindowTokens = 128_000, eventBus = null } = {}) {
-    this.#contextWindowTokens = Math.max(32_000, Number(contextWindowTokens) || 128_000);
+    this.#contextWindowTokens = resolveContextWindowTokens(contextWindowTokens, 128_000);
     this.#accounting = createTokenAccounting();
     this.#eventBus = eventBus;
   }

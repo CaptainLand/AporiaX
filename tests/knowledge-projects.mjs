@@ -74,8 +74,13 @@ try {
     const enabled = scenario !== "disabled";
     let calls = 0;
     globalThis.fetch = async (_url, request) => {
-      calls++;
       const body = JSON.parse(request.body);
+      if (scenario !== "recovered" && !calls && !body.messages.some(m => m.role === "tool")) {
+        assert(body.tools.some(t => t.function.name === "enable_task_tools"));
+        const delta = { tool_calls: [{ index: 0, id: "extensions", type: "function", function: { name: "enable_task_tools", arguments: '{"groups":["extensions"]}' } }] };
+        return new Response(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\ndata: [DONE]\n\n`);
+      }
+      calls++;
       const text = body.messages.map((m) => String(m.content || "")).join("\n");
       assert(!text.includes("BETA_UNRELATED_SENTINEL") && !text.includes("LEGACY_UNRELATED_SENTINEL"));
       assert.equal(Boolean(body.tools?.some((tool) => tool.function.name === "project_knowledge")), enabled);

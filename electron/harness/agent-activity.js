@@ -1,4 +1,4 @@
-const ROLES = ['main', 'explore', 'review', 'verify', 'curator', 'builder'];
+const ROLES = ['main', 'subagent', 'explore', 'review', 'verify', 'curator', 'builder'];
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
 
 // Lifetime counters are independent of Witness's bounded record window.

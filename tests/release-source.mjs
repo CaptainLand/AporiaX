@@ -19,9 +19,11 @@ try {
   git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'different HEAD');
   assert.throws(() => verifyReleaseSource('v1.0.0', dir), /HEAD/);
   const workflow = await readFile('.github/workflows/release-windows.yml', 'utf8');
-  assert.ok(workflow.includes('ref: refs/tags/${{ inputs.tag }}'));
-  assert.ok(workflow.indexOf('node scripts/verify-windows-release.mjs release') < workflow.indexOf('gh release upload'));
-  assert.ok(!workflow.includes('--clobber'));
+  assert.match(workflow, /permissions:\s+contents: read/);
+  assert.doesNotMatch(workflow, /gh release|--clobber/);
+  const gate = workflow.indexOf('node scripts/verify-windows-release.mjs release');
+  assert(gate > 0 && gate < workflow.indexOf('actions/upload-artifact'));
+  assert(workflow.includes('npm run test:package'));
   assert.ok(!workflow.includes('$tag = "${{ inputs.tag }}"'));
   console.log('Release: tag/version/HEAD/dirty source, safe input transport, package-verification gate, no silent overwrite: PASS');
 } finally { await rm(dir, { recursive: true, force: true }); }

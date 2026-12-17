@@ -18,7 +18,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { runtimeRunControl } from "./runtime/durable-run.js";
 import { activeTimeout } from "./runtime/run-control.js";
 import { currentExecutionMode } from "./harness/agent-budget.js";
+import { dependencyFingerprint } from './runtime/safe-dependency-session.js';
 import { applySandboxChanges, atomicJson, checkAbort, copyPrivateDependencies, hashSandboxFile, SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES } from "./sandbox-files.js";
+import { builderSnapshotLimits } from './harness/builder-workspace.js';
 
 export const SANDBOX_IMAGE = "aporiax-sandbox:0.2";
 export const SANDBOX_TIMEOUT_MS = 120_000;
@@ -30,8 +32,12 @@ export const SANDBOX_PIDS_LIMIT = 256;
 const MAX_SANDBOX_OUTPUT_CHARS = 80_000;
 const STATUS_TIMEOUT_MS = 8_000;
 const PREPARE_TIMEOUT_MS = 15 * 60_000;
+import { pruneLocalSandboxDirectory } from "./storage/disk-retention.js";
 const LOCAL_SANDBOX_DIRECTORY = "aporiax-local-sandbox";
-const LOCAL_SANDBOX_MAX_FILES = 25_000;
+export function localSandboxSnapshotLimits() {
+  const builder = builderSnapshotLimits();
+  return { maxFiles: Math.max(SNAPSHOT_MAX_FILES, builder.maxFiles), maxBytes: Math.max(SNAPSHOT_MAX_BYTES, builder.maxBytes) };
+}
 const LOCAL_SANDBOX_IGNORED_NAMES = new Set([
   ".git",
   ".hg",
@@ -131,6 +137,7 @@ function runProcess({
       cwd,
       env,
       shell: false,
+      windowsVerbatimArguments: process.platform === 'win32' && /(?:^|[\\/])cmd\.exe$/i.test(program),
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -162,8 +169,8 @@ function runProcess({
     const startedAt = activeNow();
     const slowTimer = activeTimeout(() => {
       if (!settled) notifyWatchdog("slow");
-    }, Math.min(watchdogSlowMs, Math.max(10, timeoutMs - 1)), control);
-    const timeout = activeTimeout(() => {
+    }, timeoutMs > 0 ? Math.min(watchdogSlowMs, Math.max(10, timeoutMs - 1)) : watchdogSlowMs, control);
+    const timeout = timeoutMs > 0 ? activeTimeout(() => {
       timedOut = true;
       notifyWatchdog("intervention", { reason: "timeout" });
       terminateProcessTree(child);
@@ -181,7 +188,7 @@ function runProcess({
         });
       }, 4_000);
       forcedFinish.unref?.();
-    }, timeoutMs, control);
+    }, timeoutMs, control) : () => {};
 
     signal?.addEventListener("abort", handleAbort, { once: true });
     child.stdout.on("data", (chunk) => {
@@ -250,7 +257,12 @@ function sandboxState({
   };
 }
 
-async function getSandboxEngineStatus() {
+const SANDBOX_ENGINE_CACHE_TTL_MS = 15_000;
+let cachedEngineStatus = null;
+let cachedEngineStatusExpiresAt = 0;
+let pendingEngineStatusPromise = null;
+
+async function probeSandboxEngineStatus() {
   let versionResult;
   try {
     versionResult = await dockerResult([
@@ -302,6 +314,27 @@ async function getSandboxEngineStatus() {
     imageReady: true,
     imageId: imageResult.stdout.trim(),
   });
+}
+
+async function getSandboxEngineStatus({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && cachedEngineStatus && now < cachedEngineStatusExpiresAt) {
+    return cachedEngineStatus;
+  }
+  if (!forceRefresh && pendingEngineStatusPromise) {
+    return pendingEngineStatusPromise;
+  }
+  const probe = probeSandboxEngineStatus().then((status) => {
+    cachedEngineStatus = status;
+    cachedEngineStatusExpiresAt = Date.now() + SANDBOX_ENGINE_CACHE_TTL_MS;
+    if (pendingEngineStatusPromise === probe) pendingEngineStatusPromise = null;
+    return status;
+  }, (error) => {
+    if (pendingEngineStatusPromise === probe) pendingEngineStatusPromise = null;
+    throw error;
+  });
+  pendingEngineStatusPromise = probe;
+  return probe;
 }
 
 export function projectSandboxStatusForExecutionMode(status, executionMode = null) {
@@ -361,7 +394,15 @@ export function projectSandboxStatusForExecutionMode(status, executionMode = nul
   };
 }
 
-export async function getSandboxStatus() {
+export async function getSandboxStatus({ forceRefresh = false } = {}) {
+  const mode = currentExecutionMode();
+  if (!forceRefresh && (mode === "direct" || mode === "safe")) {
+    const base = cachedEngineStatus && Date.now() < cachedEngineStatusExpiresAt
+      ? cachedEngineStatus
+      : sandboxState({ state: "skipped", detail: "" });
+    return projectSandboxStatusForExecutionMode(base, mode);
+  }
+  if (forceRefresh) { cachedEngineStatusExpiresAt = 0; pendingEngineStatusPromise = null; }
   const status = await getSandboxEngineStatus();
   return projectSandboxStatusForExecutionMode(status, currentExecutionMode());
 }
@@ -371,6 +412,8 @@ export async function prepareSandbox({
   signal,
   onOutput,
 }) {
+  cachedEngineStatusExpiresAt = 0;
+  pendingEngineStatusPromise = null;
   if (!dataDirectory) {
     throw new Error("Sandbox data directory is required.");
   }
@@ -412,7 +455,7 @@ export async function prepareSandbox({
         `Sandbox image build failed with exit code ${result.exitCode}.`,
     );
   }
-  const nextStatus = await getSandboxStatus();
+  const nextStatus = await getSandboxStatus({ forceRefresh: true });
   if (!nextStatus.available) {
     throw new Error(nextStatus.detail || "Sandbox image is unavailable.");
   }
@@ -508,10 +551,11 @@ export async function runSandboxedCommand({
   signal,
   onOutput,
   onWatchdog,
-  timeoutMs = COMMAND_WATCHDOG_INTERVENTION_MS,
+  timeoutMs = null,
   watchdogSlowMs = COMMAND_WATCHDOG_SLOW_MS,
   sandboxStatus,
   dependencyRoot,
+  dependencyWorkspaceRoot = workspaceRoot,
 }) {
   const status = sandboxStatus?.available
     ? sandboxStatus
@@ -528,6 +572,14 @@ export async function runSandboxedCommand({
     protectGit = false;
   }
   const containerName = `aporiax-${randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  if (!dependencyRoot && dependencyWorkspaceRoot !== workspaceRoot) {
+    const owner = await realpath(dependencyWorkspaceRoot);
+    const [ownerFiles, workerFiles] = await Promise.all([scanLocalSandboxFiles(owner, signal), scanLocalSandboxFiles(workspaceRoot, signal)]);
+    if (dependencyFingerprint(ownerFiles) === dependencyFingerprint(workerFiles)) {
+      try { const path = join(owner, 'node_modules'), info = await lstat(path); if (info.isDirectory() && !info.isSymbolicLink()) dependencyRoot = path; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+  }
   const relativeCwd =
     relative(workspaceRoot, cwd).replace(/\\/g, "/") || ".";
   const args = buildDockerSandboxArgs({
@@ -626,6 +678,7 @@ function shouldIgnoreLocalSandboxPath(relativePath) {
 }
 
 async function scanLocalSandboxFiles(rootPath, signal) {
+  const limits = localSandboxSnapshotLimits();
   const files = new Map();
   files.bytes = 0;
   const pending = [{ absolutePath: rootPath, relativePath: "" }];
@@ -659,11 +712,11 @@ async function scanLocalSandboxFiles(rootPath, signal) {
         );
       }
       files.bytes += (await lstat(entryAbsolutePath)).size;
-      if (files.bytes > SNAPSHOT_MAX_BYTES) throw new Error("Local sandbox project exceeds the 2 GB snapshot budget.");
+      if (files.bytes > limits.maxBytes) throw new Error('Local sandbox project exceeds the configured workspace snapshot budget.');
       files.set(entryRelativePath, await hashSandboxFile(entryAbsolutePath, signal));
-      if (files.size > LOCAL_SANDBOX_MAX_FILES) {
+      if (files.size > limits.maxFiles) {
         throw new Error(
-          `Local sandbox supports at most ${LOCAL_SANDBOX_MAX_FILES} project files.`,
+          `Local sandbox supports at most ${limits.maxFiles} project files.`,
         );
       }
     }
@@ -732,6 +785,16 @@ async function synchronizeLocalSandbox({
   return applySandboxChanges({ workspaceRoot, sandboxWorkspace, sandboxDirectory, baselineFiles, sandboxFiles, manifest, signal, beforeApply });
 }
 
+async function compatibleSafeDependencies(workspaceRoot, baselineFiles, dependencySession, dependencyWorkspaceRoot, signal) {
+  const previous = dependencySession?.source(workspaceRoot, baselineFiles);
+  if (previous) return previous;
+  if (!dependencyWorkspaceRoot) return null;
+  const owner = await realpath(dependencyWorkspaceRoot);
+  if (owner === workspaceRoot) return null;
+  const ownerFiles = await scanLocalSandboxFiles(owner, signal);
+  return dependencyFingerprint(ownerFiles) === dependencyFingerprint(baselineFiles) ? dependencySession?.source(owner, ownerFiles) || owner : null;
+}
+
 export function localSandboxRootPath(baseDirectory) {
   return resolve(
     baseDirectory || tmpdir(),
@@ -742,8 +805,13 @@ export function localSandboxRootPath(baseDirectory) {
 async function createLocalSandboxDirectory(baseDirectory) {
   const localSandboxRoot = localSandboxRootPath(baseDirectory);
   await mkdir(localSandboxRoot, { recursive: true });
-  const retained = (await readdir(localSandboxRoot, { withFileTypes: true })).filter((item) => item.isDirectory() && !item.name.startsWith("."));
-  if (retained.length >= 20) throw new Error(`Safe sandbox has 20 retained/active snapshots. Review and clean recovery folders before continuing: ${localSandboxRoot}`);
+  let retained = (await readdir(localSandboxRoot, { withFileTypes: true })).filter((item) => item.isDirectory() && !item.name.startsWith("."));
+  if (retained.length >= 12) {
+    await pruneLocalSandboxDirectory(localSandboxRoot, { maxRetained: 6 }).catch(() => {});
+    retained = (await readdir(localSandboxRoot, { withFileTypes: true })).filter((item) => item.isDirectory() && !item.name.startsWith("."));
+  }
+  // Active and unresolved recovery directories are not disposable. The
+  // existing free-space check below governs new copies, not a directory count.
   return mkdtemp(join(localSandboxRoot, `${process.pid}-`));
 }
 
@@ -761,12 +829,50 @@ async function removeLocalSandboxDirectory(
   await rm(sandboxDirectory, { recursive: true, force: true });
 }
 
+// A long-running preview owns a private copy until it exits. Its changes
+// are never written back, since there is no bounded command to reconcile.
+export async function prepareSafeProcessWorkspace({ workspaceRoot, cwd, signal, localSandboxBaseDirectory, dependencySession, dependencyWorkspaceRoot }) {
+  const root = await realpath(workspaceRoot), originalCwd = await realpath(cwd);
+  if (!isPathInside(root, originalCwd)) throw new Error('Process working directory must stay inside the workspace.');
+  const base = localSandboxRootPath(localSandboxBaseDirectory);
+  if (isPathInside(root, base)) throw new Error('Safe preview storage must be outside its source workspace.');
+  const directory = await createLocalSandboxDirectory(localSandboxBaseDirectory);
+  const physical = await realpath(directory), physicalBase = await realpath(base);
+  const close = async () => {
+    const target = await realpath(directory).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+    if (!target) return;
+    if (target !== physical || target === physicalBase || !isPathInside(physicalBase, target) || await realpath(base) !== physicalBase)
+      throw new Error('The Safe preview directory moved; refusing to clean an unverified target.');
+    await removeLocalSandboxDirectory(directory, localSandboxBaseDirectory);
+  };
+  try {
+    if (!isPathInside(physicalBase, physical) || isPathInside(root, physical)) throw new Error('Safe preview storage resolves outside its allowed location.');
+    const snapshot = join(directory, 'workspace');
+    const baseline = await scanLocalSandboxFiles(root, signal);
+    const space = await statfs(directory), limits = localSandboxSnapshotLimits();
+    const maxBytes = Math.min(limits.maxBytes, Math.floor((space.bavail * space.bsize - 512 * 1024 ** 2) / 3));
+    if (maxBytes <= 0 || baseline.bytes > maxBytes) throw new Error('Insufficient disk space for a Safe preview workspace copy.');
+    const dependencySource = await compatibleSafeDependencies(root, baseline, dependencySession, dependencyWorkspaceRoot, signal);
+    await copyWorkspaceToLocalSandbox(root, snapshot, { budget: { files: 0, bytes: 0, maxBytes, maxFiles: limits.maxFiles }, signal, dependencySource });
+    const copied = await scanLocalSandboxFiles(snapshot, signal);
+    if (copied.size !== baseline.size || [...copied].some(([path, hash]) => baseline.get(path) !== hash))
+      throw new Error('Workspace changed while copying the Safe preview; no process started.');
+    const copyCwd = join(snapshot, relative(root, originalCwd));
+    if (!(await lstat(copyCwd)).isDirectory()) throw new Error('Working directory is unavailable in the Safe preview copy.');
+    checkAbort(signal);
+    return { cwd: copyCwd, close };
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
+}
+
 function hostShell(command) {
   if (process.platform === "win32") {
     const systemRoot = process.env.SystemRoot || "C:\\Windows";
     return {
       program: join(systemRoot, "System32", "cmd.exe"),
-      args: ["/d", "/s", "/c", command],
+      args: ['/d', '/s', '/c', `"${command}"`],
     };
   }
   return {
@@ -782,7 +888,7 @@ export async function runLocalSandboxedCommand({
   signal,
   onOutput,
   onWatchdog,
-  timeoutMs = COMMAND_WATCHDOG_INTERVENTION_MS,
+  timeoutMs = null,
   watchdogSlowMs = COMMAND_WATCHDOG_SLOW_MS,
   sandboxStatus,
   localSandboxBaseDirectory,
@@ -791,6 +897,7 @@ export async function runLocalSandboxedCommand({
   onRecovery,
   beforeApply,
   dependencySession = null,
+  dependencyWorkspaceRoot = workspaceRoot,
 }) {
   workspaceRoot = await realpath(workspaceRoot);
   cwd = await realpath(cwd);
@@ -834,13 +941,14 @@ export async function runLocalSandboxedCommand({
     await atomicJson(manifestPath, manifest);
     const baselineFiles = await scanLocalSandboxFiles(workspaceRoot, signal);
     const space = await statfs(sandboxDirectory);
-    const maxBytes = Math.min(SNAPSHOT_MAX_BYTES, Math.floor((space.bavail * space.bsize - 512 * 1024 ** 2) / 3));
+    const maxBytes = Math.min(localSandboxSnapshotLimits().maxBytes, Math.floor((space.bavail * space.bsize - 512 * 1024 ** 2) / 3));
     if (baselineFiles.bytes > maxBytes || maxBytes <= 0) throw new Error("Insufficient disk space for a recoverable Safe snapshot; free disk space or narrow the workspace.");
-    const budget = { files: 0, bytes: 0, maxBytes, maxFiles: SNAPSHOT_MAX_FILES };
+    const budget = { files: 0, bytes: 0, maxBytes, maxFiles: localSandboxSnapshotLimits().maxFiles };
+    const dependencySource = await compatibleSafeDependencies(workspaceRoot, baselineFiles, dependencySession, dependencyWorkspaceRoot, signal);
     await copyWorkspaceToLocalSandbox(
       workspaceRoot,
       sandboxWorkspace,
-      { budget, signal, dependencySource: dependencySession?.source(workspaceRoot, baselineFiles) || null },
+      { budget, signal, dependencySource },
     );
     const copied = await scanLocalSandboxFiles(sandboxWorkspace, signal);
     if (copied.size !== baselineFiles.size || [...copied].some(([path, hash]) => baselineFiles.get(path) !== hash)) throw new Error("Workspace changed while creating the sandbox snapshot; no command was started.");
@@ -924,7 +1032,7 @@ export async function runHostFallbackCommand({
   signal,
   onOutput,
   onWatchdog,
-  timeoutMs = COMMAND_WATCHDOG_INTERVENTION_MS,
+  timeoutMs = null,
   watchdogSlowMs = COMMAND_WATCHDOG_SLOW_MS,
   sandboxStatus,
 }) {

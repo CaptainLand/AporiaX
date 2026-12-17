@@ -41,7 +41,7 @@ Windows x64 · 2026-10-15
 - 不修改 Cloud 扣费、服务器安全配置或最低客户端版本；本次发布不部署 Web / Cloud。云模型与真实硬件环境的所有组合不可能由本地回归覆盖，失败时保留具体诊断。
 - 当前版本使用仓库的源码可用许可；不追溯撤销 RC5.2 及更早已按 MIT 发布副本的权利，第三方组件保持各自许可。
 
-官网：[aporiax.cloud](https://aporiax.cloud) · [GitHub Release](https://github.com/CaptainLand/AporiaX/releases/tag/v1.0.0)
+项目：[主页](https://captainland.github.io/AporiaX_web/) · [GitHub Release](https://github.com/CaptainLand/AporiaX/releases/tag/v1.0.0)
 
 ## English summary
 

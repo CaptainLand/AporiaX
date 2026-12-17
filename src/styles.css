@@ -1080,6 +1080,18 @@ textarea::placeholder {
   margin-top: 32px;
 }
 
+/* Leave the transcript in the DOM for native find, focus and text selection.
+   Chromium skips layout/paint of distant old turns, not the live reply. */
+.defer-offscreen-turns > [data-defer-offscreen] {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 140px;
+}
+
+.defer-offscreen-turns > .user-message[data-defer-offscreen],
+.defer-offscreen-turns > .historical-run[data-defer-offscreen]:not([open]) {
+  contain-intrinsic-block-size: auto 70px;
+}
+
 .anchor-restore-notice {
   display: flex;
   width: min(100%, 520px);
@@ -1120,12 +1132,13 @@ textarea::placeholder {
 .message-bubble {
   max-width: 75%;
   padding: 10px 14px;
-  border-radius: var(--radius-xl) var(--radius-xl) var(--radius-xs) var(--radius-xl);
+  border-radius: 22px;
   color: var(--gray-12);
   background: var(--gray-4);
   font-size: var(--text-base);
   line-height: 1.6;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .connection-note {
@@ -1866,51 +1879,59 @@ body.panel-is-resizing * {
 }
 
 .code-block {
+  max-width: 100%;
   overflow: hidden;
   margin: 13px 0 17px;
-  border: 1px solid var(--gray-6);
-  border-radius: var(--radius-md);
+  border: 0;
+  border-radius: var(--radius-lg);
   background: var(--gray-2);
 }
 
 .code-block-toolbar {
   display: flex;
-  height: 34px;
+  min-height: 30px;
   align-items: center;
   justify-content: space-between;
-  padding: 0 9px 0 12px;
-  border-bottom: 1px solid color-mix(in srgb, var(--gray-12) 8%, transparent);
-  color: var(--gray-10);
-  background: var(--gray-4);
+  gap: 8px;
+  padding: 2px 9px 0 14px;
+  color: var(--text-2);
   font-family:
     var(--font-mono);
   font-size: var(--text-2xs);
   text-transform: lowercase;
 }
 
+.code-block-toolbar > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .code-block-toolbar button {
   display: inline-flex;
+  flex: none;
   height: 25px;
   align-items: center;
   gap: 5px;
   padding: 0 7px;
   cursor: pointer;
   border-radius: var(--radius-sm);
-  color: var(--gray-11);
+  color: var(--text-2);
   background: transparent;
   font-family: inherit;
   font-size: var(--text-2xs);
 }
 
-.code-block-toolbar button:hover {
-  color: var(--gray-12);
-  background: color-mix(in srgb, var(--gray-12) 8%, transparent);
+.code-block-toolbar button:is(:hover, :focus-visible) {
+  color: var(--text-1);
+  background: var(--gray-3);
 }
 
 .code-block pre {
   margin: 0;
   overflow: auto;
-  padding: 14px 15px 16px;
+  padding: 4px 14px 12px;
   white-space: pre;
 }
 
@@ -2986,12 +3007,26 @@ body.panel-is-resizing * {
 
 .composer-attachments {
   display: flex;
-  padding: 10px 11px 0;
-  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  padding: 10px 11px 5px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-wrap: nowrap;
+  scrollbar-width: thin;
+  scrollbar-color: var(--gray-7) transparent;
   gap: 7px;
 }
 
+:root[data-theme] .composer-attachments::-webkit-scrollbar { height: 8px; }
+:root[data-theme] .composer-attachments::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--radius-full);
+  background: var(--gray-7) padding-box;
+}
+
 .composer-attachments figure {
+  flex: 0 0 72px;
   width: 72px;
   height: 54px;
   cursor: grab;
@@ -3000,6 +3035,7 @@ body.panel-is-resizing * {
 .composer-document-attachment {
   position: relative;
   display: flex;
+  flex: 0 0 auto;
   width: min(255px, 100%);
   height: 54px;
   align-items: center;
@@ -3196,6 +3232,15 @@ body.panel-is-resizing * {
   gap: 7px;
   font-size: var(--text-2xs);
   line-height: 1.45;
+}
+
+.approval-similarity {
+  margin: 0;
+  padding: 0 14px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: var(--gray-11);
 }
 
 .approval-actions {
@@ -6744,7 +6789,7 @@ body.panel-is-resizing * {
   color: var(--accent-9);
 }
 
-.witness-record.failed .witness-record-state {
+.witness-record:is(.failed, .skipped, .blocked, .interrupted, .partial) .witness-record-state {
   color: var(--red-9);
 }
 
@@ -6774,9 +6819,40 @@ body.panel-is-resizing * {
   font-size: var(--text-2xs);
 }
 
+.witness-record > div > .witness-completion-usage {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
 .witness-record time {
   font-variant-numeric: tabular-nums;
 }
+
+.witness-history {
+  min-width: 0;
+  color: var(--gray-10);
+  font-size: var(--text-2xs);
+}
+
+.witness-history summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.witness-history[open] summary svg { transform: rotate(180deg); }
+.witness-history summary:hover strong { text-decoration: underline; }
+.witness-history > div {
+  margin-top: 4px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.witness-record:has(.witness-history[open]) { align-items: start; }
 
 .witness-toggle {
   display: inline-flex;
@@ -7985,24 +8061,12 @@ body.panel-is-resizing * {
 .edited-files-card,
 .self-check-card,
 .office-artifact-summary,
-.office-artifact-metrics > div,
-.code-block {
+.office-artifact-metrics > div {
   border: 0;
   -webkit-backdrop-filter: blur(22px) saturate(132%);
   backdrop-filter: blur(22px) saturate(132%);
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, var(--gray-1) 42%, transparent), inset 0 -1px 0 color-mix(in srgb, var(--gray-12) 4%, transparent), var(--shadow-lg);
-}
-
-.code-block {
-  background:
-    color-mix(in srgb, var(--gray-1) 78%, transparent);
-}
-
-.code-block-toolbar {
-  border-bottom-color: color-mix(in srgb, var(--gray-12) 8%, transparent);
-  color: var(--gray-10);
-  background: color-mix(in srgb, var(--gray-2) 78%, transparent);
 }
 
 .approval-command {
@@ -8106,8 +8170,7 @@ body.panel-is-resizing * {
 :root[data-theme="dark"] .markdown-message table,
 :root[data-theme="dark"] .edited-files-card,
 :root[data-theme="dark"] .office-artifact-summary,
-:root[data-theme="dark"] .office-artifact-metrics > div,
-:root[data-theme="dark"] .code-block {
+:root[data-theme="dark"] .office-artifact-metrics > div {
   background:
     color-mix(in srgb, var(--gray-6) 68%, transparent);
 }
@@ -8187,25 +8250,9 @@ body.panel-is-resizing * {
 :root[data-theme="dark"] .self-check-card,
 :root[data-theme="dark"] .office-artifact-summary,
 :root[data-theme="dark"] .office-artifact-metrics > div,
-:root[data-theme="dark"] .code-block,
 :root[data-theme="dark"] .composer {
   background:
     var(--liquid-glass-fill);
-}
-
-:root[data-theme="dark"] .code-block-toolbar {
-  border-bottom-color: color-mix(in srgb, var(--gray-12) 8%, transparent);
-  color: var(--gray-10);
-  background: color-mix(in srgb, var(--gray-12) 4%, transparent);
-}
-
-:root[data-theme="dark"] .code-block-toolbar button {
-  color: var(--gray-11);
-}
-
-:root[data-theme="dark"] .code-block-toolbar button:hover {
-  color: var(--gray-12);
-  background: color-mix(in srgb, var(--gray-12) 8%, transparent);
 }
 
 :root[data-theme="dark"] .markdown-message .code-block code {
@@ -12765,11 +12812,14 @@ button.anchor-history-heading:hover {
 }
 
 :root[data-theme] .message-bubble {
-  border: 1px solid var(--gray-5);
+  border: 0;
   background: var(--gray-3);
   color: var(--text-1);
   box-shadow: none;
 }
+
+/* Keep the slightly heavier user message weight without changing its original size or spacing. */
+:root[data-theme] .user-message .message-bubble { font-weight: var(--weight-medium); }
 
 :root[data-theme] .assistant-message-content {
   font-size: var(--text-base);
@@ -12822,13 +12872,6 @@ button.anchor-history-heading:hover {
   font-size: 0.9em;
 }
 
-:root[data-theme] .code-block {
-  border: 1px solid var(--gray-5);
-  border-radius: var(--radius-md);
-  background: var(--gray-2);
-  box-shadow: none;
-}
-
 :root[data-theme] .markdown-message .code-block code {
   border: 0;
   background: transparent;
@@ -12838,6 +12881,7 @@ button.anchor-history-heading:hover {
 /* Share lightweight document typography between reply text and progress. */
 :root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message {
   font-size: var(--text-base);
+  font-weight: var(--weight-medium);
   line-height: 1.75;
   letter-spacing: -0.01em;
 }
@@ -12847,8 +12891,8 @@ button.anchor-history-heading:hover {
 }
 
 :root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message :is(h1, h2) {
-  margin: 22px 0 10px;
-  font-size: 17px;
+  margin: 14px 0 6px;
+  font-size: var(--text-base);
   font-weight: var(--weight-semibold);
   letter-spacing: -0.01em;
 }
@@ -12856,6 +12900,7 @@ button.anchor-history-heading:hover {
 :root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message :is(h3, h4, h5, h6) {
   display: block;
   min-height: 0;
+  margin: 14px 0 6px;
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -12879,10 +12924,14 @@ button.anchor-history-heading:hover {
   margin-top: 3px;
 }
 
-/* Soften reading text, without dimming headings, links or fenced code. */
+/* Brighten dark-mode reply text toward crisp off-white for higher contrast and clarity. */
 :root[data-theme="dark"] .assistant-message-content > .markdown-message :is(p, li),
 :root[data-theme="dark"] .assistant-message-content > .markdown-message :is(p, li) > code {
-  color: color-mix(in srgb, var(--text-1) 70%, var(--text-2));
+  color: color-mix(in srgb, var(--text-1) 62%, #fff);
+}
+
+:root[data-theme="dark"] .assistant-message-content > .markdown-message :is(h1, h2, h3, h4, h5, h6, strong) {
+  color: color-mix(in srgb, var(--text-1) 35%, #fff);
 }
 
 /* Give light-mode reading text a little more ink without changing the theme. */
@@ -12905,14 +12954,26 @@ button.anchor-history-heading:hover {
 }
 
 :root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message .code-block {
-  font-size: var(--text-base);
-  line-height: 1.7;
+  font-size: calc(var(--text-base) * 1.045);
+  line-height: calc(var(--text-base) * 1.7);
   letter-spacing: normal;
 }
 
 :root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message table {
+  font-size: calc(var(--text-sm) * 1.045);
+  line-height: calc(var(--text-sm) * 1.4);
   letter-spacing: normal;
 }
+:root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message table th { font-size: calc(var(--text-xs) * 1.045); }
+:root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message table :is(th, td) { padding-top: 6px; padding-bottom: 6px; }
+:root[data-theme] :is(.assistant-message-content, .assistant-progress-entry) > .markdown-message .code-block code { font-size: calc(var(--text-sm) * 1.045); line-height: calc(var(--text-sm) * 1.5); }
+
+/* Preserve short column labels; wide tables scroll within the message. */
+.conversation-table-scroll { max-width: 100%; overflow-x: auto; }
+.conversation-table-scroll:focus-visible { outline: 2px solid var(--accent-9); outline-offset: 2px; }
+.conversation-table-scroll th { white-space: nowrap; }
+.conversation-table-scroll td { overflow-wrap: anywhere; }
+
 
 .assistant-delivery-details {
   margin-top: 10px;
@@ -12941,9 +13002,14 @@ button.anchor-history-heading:hover {
   outline-offset: 3px;
   border-radius: var(--radius-xs);
 }
-.assistant-delivery-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.assistant-delivery-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 .assistant-delivery-toggle svg { transition: transform 160ms ease; }
 .assistant-delivery-details-content { display: grid; gap: 10px; margin-top: 8px; }
+.assistant-delivery-details-content > .markdown-message {
+  min-width: 0;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--border);
+}
 .assistant-delivery-details-content > .edited-files-card { margin: 0; min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   .assistant-delivery-toggle svg { transition: none; }

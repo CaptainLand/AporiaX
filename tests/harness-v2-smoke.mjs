@@ -262,7 +262,7 @@ const registry = createAgentDefinitionRegistry();
 const builderDefinition = registry.get("builder");
 assert(builderDefinition);
 assert(builderDefinition.tools.includes("write_file"));
-assert(!builderDefinition.tools.includes("run_command"), "Isolated Builders must delegate command verification to Main/Verify");
+assert(builderDefinition.tools.includes("run_command"), "Builder supports commands within the parent's delegated scope");
 assert(registry.get("verify").tools.includes("run_command"));
 
 const builderPolicy = createPermissionPolicy("builder-write");

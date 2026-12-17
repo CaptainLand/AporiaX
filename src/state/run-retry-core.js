@@ -1,3 +1,18 @@
+// A retry continues the selected execution, even if it failed without the app
+// restarting. `recoverable` is only a startup decoration, not the source of truth.
+export function taskContinuationRequest(task, message) {
+  if (message?.preJournalFailure && !message?.recoverable?.runId && !message?.retryCheckpointId && task?.id && message?.id && !message?.anchorRestoredAt) return { taskId: task.id, retryAssistantId: message.id, retrySourceUserId: message.sourceUserId || '', recoveryRunId: '', retryMode: 'resend', force: true };
+  const recoveryRunId = message?.recoverable?.runId || message?.retryCheckpointId || message?.runId;
+  if (!task?.id || !message?.id || !recoveryRunId || message.anchorRestoredAt) {
+    throw new Error(message?.anchorRestoredAt
+      ? '这一轮已回退，不能从旧检查点继续；请根据当前文件发起新要求。'
+      : '找不到这一轮的运行记录，未从头重做；现有文件仍保留。');
+  }
+  return { taskId: task.id, retryAssistantId: message.id,
+    retrySourceUserId: message.sourceUserId || '', recoveryRunId,
+    retryMode: 'continue', force: true };
+}
+
 function taskRunEntries(runs, taskId) {
   if (!(runs instanceof Map) || !taskId) return [];
   return [...runs.entries()].filter(([, run]) => run?.taskId === taskId);
@@ -30,6 +45,8 @@ export async function prepareTaskRetry({
   listActiveRuns,
   interruptRun,
   interruptActive = false,
+  expectedRunId = '',
+  canProceed = () => true,
   sleep = (milliseconds) =>
     new Promise((resolvePromise) => setTimeout(resolvePromise, milliseconds)),
   timeoutMs = 8_000,
@@ -50,8 +67,26 @@ export async function prepareTaskRetry({
   }
 
   if (mainSnapshot !== null) {
+    if (!canProceed()) return { ready: false, reason: "cancelled", removedRunIds: [] };
     let matchingMainRuns = activeTaskRuns(mainSnapshot, taskId);
+    const hasNewerRun = () => expectedRunId && matchingMainRuns.some(run => run.runId !== expectedRunId);
+    // Paused tools drain in place. Never cancel a command just to switch models.
+    while (expectedRunId && !hasNewerRun() && matchingMainRuns.some(run =>
+      run.paused && run.activeTools > 0 && !run.pendingApprovals && !run.pauseReasons?.includes('clarification'))) {
+      await sleep(500);
+      if (!canProceed()) return { ready: false, reason: 'cancelled', removedRunIds: [] };
+      try {
+        const snapshot = await listActiveRuns();
+        if (!Array.isArray(snapshot)) throw new Error("Invalid active run snapshot");
+        matchingMainRuns = activeTaskRuns(snapshot, taskId);
+      } catch {
+        return { ready: false, reason: 'main-status-unavailable', removedRunIds: [] };
+      }
+      if (!matchingMainRuns.length || !canProceed()) return { ready: false, reason: 'cancelled', removedRunIds: [] };
+    }
+    if (hasNewerRun()) return { ready: false, reason: 'task-still-active', removedRunIds: [] };
     if (!matchingMainRuns.length) {
+      if (expectedRunId) return { ready: false, reason: 'cancelled', removedRunIds: [] };
       return {
         ready: true,
         reason: "main-confirmed-idle",
@@ -70,9 +105,12 @@ export async function prepareTaskRetry({
     }
 
     if (typeof interruptRun === "function") {
-      await Promise.allSettled(
+      const stopped = await Promise.allSettled(
         matchingMainRuns.map((run) => interruptRun(run.runId)),
       );
+      if (expectedRunId && !stopped.some(result => result.status === 'fulfilled' && result.value === true)) {
+        return { ready: false, reason: 'model-switch-not-paused', removedRunIds: [] };
+      }
     }
 
     const deadline = Date.now() + timeoutMs;
@@ -82,6 +120,7 @@ export async function prepareTaskRetry({
         const snapshot = await listActiveRuns();
         if (!Array.isArray(snapshot)) throw new Error("Invalid active run snapshot");
         matchingMainRuns = activeTaskRuns(snapshot, taskId);
+        if (hasNewerRun()) return { ready: false, reason: 'task-still-active', removedRunIds: [] };
       } catch {
         return {
           ready: false,
@@ -106,6 +145,8 @@ export async function prepareTaskRetry({
   }
 
   // Compatibility fallback for older preload bridges without activeRuns().
+  if (expectedRunId) return { ready: false, reason: 'main-status-unavailable', removedRunIds: [] };
+  if (!canProceed()) return { ready: false, reason: "cancelled", removedRunIds: [] };
   const localEntries = taskRunEntries(rendererRuns, taskId);
   if (!localEntries.length) {
     return { ready: true, reason: "renderer-idle", removedRunIds: [] };
@@ -144,6 +185,8 @@ export async function executeTaskRetry({
   listActiveRuns,
   interruptRun,
   interruptActive = false,
+  expectedRunId = '',
+  canProceed,
   onReady,
   startRetry,
 }) {
@@ -154,6 +197,8 @@ export async function executeTaskRetry({
       listActiveRuns,
       interruptRun,
       interruptActive,
+      expectedRunId,
+      canProceed,
     });
     if (!preparation.ready) {
       return {
@@ -163,7 +208,9 @@ export async function executeTaskRetry({
       };
     }
 
+    if (canProceed && !canProceed()) return { started: false, reason: "cancelled", preparation };
     await onReady?.(preparation);
+    if (canProceed && !canProceed()) return { started: false, reason: "cancelled", preparation };
     if (typeof startRetry !== "function") {
       return {
         started: false,

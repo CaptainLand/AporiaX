@@ -21,13 +21,13 @@ const TITLES = {
   process: "Process",
   file: "File",
   sidechat: "临时聊天",
-  teamchat: "团队消息",
   git: "Git",
 };
 
 export function WorkbenchTabs({
   layout,
   resources,
+  isViewEnabled = () => true,
   onSelect,
   onClose,
   onReorder,
@@ -129,24 +129,21 @@ export function WorkbenchTabs({
         </button>
         {plusOpen ? (
           <div className="workbench-menu" role="menu">
-            <button type="button" role="menuitem" onClick={() => { onOpen('teamchat'); setPlusOpen(false); }}>
-              <MessagesSquare size={14} /> {tr('团队消息', 'Team messages')}
-            </button>
             <button type="button" role="menuitem" onClick={() => { onOpen("sidechat"); setPlusOpen(false); }}>
               <MessagesSquare size={14} /> {tr("临时聊天", "Temporary chat")}
             </button>
-            <button type="button" role="menuitem" onClick={() => { onOpen("route"); setPlusOpen(false); }}>
+            {isViewEnabled("route") && <button type="button" role="menuitem" onClick={() => { onOpen("route"); setPlusOpen(false); }}>
               <GitCompare size={14} /> {tr("变更", "Changes")}
-            </button>
+            </button>}
             <button type="button" role="menuitem" onClick={() => { onCreate("browser"); setPlusOpen(false); }}>
               <Globe size={14} /> Browser
             </button>
             <button type="button" role="menuitem" onClick={() => { onCreate("terminal"); setPlusOpen(false); }}>
               <TerminalSquare size={14} /> {tr("终端", "Terminal")}
             </button>
-            <button type="button" role="menuitem" onClick={() => { onOpen("file"); setPlusOpen(false); }}>
+            {isViewEnabled("workspace") && <button type="button" role="menuitem" onClick={() => { onOpen("file"); setPlusOpen(false); }}>
               <FileText size={14} /> {tr("文件", "File")}
-            </button>
+            </button>}
             <button type="button" role="menuitem" onClick={() => { onOpen("git"); setPlusOpen(false); }}>
               <GitBranch size={14} /> Git
             </button>

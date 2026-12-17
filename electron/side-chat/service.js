@@ -24,7 +24,7 @@ export function createSideChatService({ dataDirectory, resolveProvider, loadTask
     return { key, mode, taskId: input.taskId, scope: input.scope };
   }
   async function persist(id, session) {
-    const bytes = JSON.stringify(session);
+    const bytes = JSON.stringify({ ...session, taskId: id.taskId });
     const pending = (tails.get(id.key) || Promise.resolve()).catch(() => {}).then(async () => {
       await mkdir(directory(), { recursive: true });
       const target = join(directory(), id.key + ".json");

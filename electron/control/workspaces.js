@@ -166,7 +166,7 @@ async function inventory(root) {
 }
 
 /** Retained patch and manifest are relative to the initial copy, including dirty source files. */
-export async function finalizeControlWorkspace(handle, result) {
+export async function finalizeControlWorkspace(handle, result, { releaseBaseline = false } = {}) {
   if (!handle?.baselineRoot) return { ...result, workspace: handle?.workspace };
   const value = { ...result, workspace: handle.workspace };
   try {
@@ -204,6 +204,11 @@ export async function finalizeControlWorkspace(handle, result) {
       { name: "manifest.json", path: ".aporiax-control-output/manifest.json", mimeType: "application/json" },
       ...changes.filter(x => x.status !== "deleted").slice(0, 100).map(x => ({ name: x.path, path: x.path }))];
     if (changes.some(x => x.patchOmitted)) value.risks = [...(Array.isArray(result?.risks) ? result.risks : []), "Some binary/large or costly file changes are available as files but omitted from the text patch. See manifest.json."];
+    if (releaseBaseline && !changes.some(x => x.patchOmitted) &&
+        handle.baselineRoot === join(dirname(handle.workspacePath), "baseline") &&
+        !((await lstat(handle.baselineRoot)).isSymbolicLink())) {
+      await rm(handle.baselineRoot, { recursive: true, force: true }).catch(() => {});
+    }
   } catch (error) {
     value.risks = [...(Array.isArray(result?.risks) ? result.risks : []), `Workspace retained, but output manifest needs inspection: ${error.message}`];
   }

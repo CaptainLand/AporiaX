@@ -9,7 +9,7 @@ import { PUBLIC_WINDOWS_TARGETS, windowsReleaseArtifacts } from '../scripts/wind
 
 const version = '1.0.6';
 const plan = windowsReleaseArtifacts(version);
-const expected = ['AporiaX-Setup-1.0.6-x64.exe', 'AporiaX-Setup-1.0.6-x64.exe.blockmap', 'latest.yml', 'SHA256SUMS-1.0.6.txt'];
+const expected = ['AporiaX-Local-Setup-1.0.6-x64.exe', 'AporiaX-Local-Setup-1.0.6-x64.exe.blockmap', 'latest.yml', 'SHA256SUMS-1.0.6.txt'];
 assert.deepEqual(PUBLIC_WINDOWS_TARGETS, ['nsis']);
 assert.deepEqual(plan.assets, expected);
 assert.deepEqual(plan.payloadKinds, ['Setup']);
@@ -27,23 +27,20 @@ assert.throws(() => windowsReleaseArtifacts(version, { updateFile: '../latest.ym
 const pkg = JSON.parse(await readFile('package.json', 'utf8'));
 assert.deepEqual(pkg.build.win.target, [{ target: 'nsis', arch: ['x64'] }]);
 const builder = await readFile('scripts/build-public-release.mjs', 'utf8');
-assert.ok(builder.includes('createTarget([...PUBLIC_WINDOWS_TARGETS], Arch.x64)'));
+assert.ok(builder.includes('createTarget(["nsis"], Arch.x64)'));
 assert.ok(!builder.includes('"portable"'));
 const releaseWorkflow = await readFile('.github/workflows/release-windows.yml', 'utf8');
 assert.ok(!releaseWorkflow.includes('AporiaX-Portable-'));
-assert.ok(releaseWorkflow.includes('AporiaX-Setup-$version-x64.exe.blockmap'));
-const mirrorWorkflow = yaml.load(await readFile('.github/workflows/upload-verified-desktop-mirror.yml', 'utf8'));
-const upload = mirrorWorkflow.jobs.upload.steps.find(step => step.name === 'Download exact published mirror files and fill draft assets').run;
-assert.ok(!upload.includes('AporiaX-Portable-'));
-assert.ok(!upload.includes('--clobber'));
-const gates = [...upload.matchAll(/node --input-type=module <<'NODE'\n([\s\S]*?)\nNODE/g)].map(match => match[1]);
-assert.equal(gates.length, 2, 'Validate both embedded manifest and draft-asset gates');
+assert.match(builder, /publish: "never"/);
+const paths = yaml.load(releaseWorkflow).jobs.package.steps.find(step => step.uses?.startsWith('actions/upload-artifact')).with.path;
+assert.deepEqual(paths.trim().split('\n'), ['release/*.exe','release/*.blockmap','release/latest.yml','release/SHA256SUMS-*.txt']);
+const gates = await Promise.all(['manifest','draft'].map(name => readFile('scripts/check-local-'+name+'.mjs','utf8')));
 
 const dir = await mkdtemp(join(tmpdir(), 'aporia-installer-only-'));
 const runGate = (index, pass) => {
   const result = spawnSync(process.execPath, ['--input-type=module'], {
     cwd: dir, input: gates[index], encoding: 'utf8', windowsHide: true,
-    env: { ...process.env, RELEASE_VERSION: version, RELEASE_TAG: 'v' + version },
+    env: { ...process.env, RELEASE_VERSION: version, RELEASE_TAG: 'local-v' + version },
   });
   assert.ifError(result.error);
   if (pass) assert.equal(result.status, 0, result.stderr);
@@ -69,7 +66,7 @@ try {
     await writeFile(join(dir, name), bytes);
     assets.push({ name, state: 'uploaded', size: bytes.length, digest: 'sha256:' + sha(bytes) });
   }
-  const draft = { tagName: 'v' + version, isDraft: true, assets };
+  const draft = { tagName: 'local-v' + version, isDraft: true, assets };
   const checkDraft = async (release, pass) => {
     await writeFile(join(dir, 'release.json'), JSON.stringify(release));
     runGate(1, pass);

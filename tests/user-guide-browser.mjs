@@ -20,7 +20,6 @@ try {
   const website = web.resolvedUrls.local[0];
   // Home can initialize the pre-existing auth flow. Stub only the Cloud domain;
   // the guide itself must issue no API or external asset requests at all.
-  await page.route("https://captainlan.tail0f652a.ts.net/**", (route) => route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"TEST_ANONYMOUS"}' }));
   await page.goto(website);
   const entry = page.locator('.nav-links a[href$="guide/"]');
   await entry.waitFor();

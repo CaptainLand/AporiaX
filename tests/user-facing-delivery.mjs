@@ -6,9 +6,18 @@ import { forkPublicHistory } from '../electron/side-chat/temporary-context.js';
 import { sanitizeRunResult } from '../electron/run-store.js';
 import { TOOL_DEFINITIONS } from '../electron/runtime/native-tool-catalog.js';
 import { deliveryNotice, deliveryPresentation } from '../electron/runtime/workflow-policy.js';
-import { conversationalReplyDetails, supportingReply } from '../shared/reply-presentation.js';
+import { conversationalReplyDetails, supportingReply, presentAssistantReply, splitReplySections } from '../shared/reply-presentation.js';
 
 assert.equal(supportingReply('做好了。', ''), '');
+for (const example of [
+  '## 补充说明\n不能只有折叠内容',
+  '说明\n\n```md\n## 补充说明\n代码\n```',
+  'Example\n~~~md\n## Details\nexample\n~~~',
+  '结果\n## 补充说明\n清单\n## 风险\n需要关注',
+  '结果\n## 补充说明\n', '用户要求的文件清单\n- a.js\n- b.js\n- c.js',
+]) assert.equal(splitReplySections(example),null);
+assert.deepEqual(presentAssistantReply('已修改。\n## 补充说明\n细节', {warnings:'请先备份。',details:'细节'}),
+  {content:'已修改。\n\n请先备份。',deliveryDetails:'细节'});
 assert.equal(supportingReply('做好了。', '做好了。'), '');
 assert.equal(supportingReply('做好了。', '验证说明：'), '');
 assert.equal(supportingReply('做好了。', '验证与限制\n\n做好了。'), '');
@@ -59,11 +68,29 @@ assert.equal(sanitizeFinalAnswer('请解释 certification 和 scope 的含义。
 const original = globalThis.fetch;
 let calls = 0;
 try {
+  for (const [language,title] of [['zh-CN','补充说明'],['en','Details']]) {
+    const requests = [];
+    globalThis.fetch = async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      const content = summary + '\r\n\r\n## ' + title + '\r\n\r\n- `main.js`\n- `tools.js`';
+      return new Response('data: '+JSON.stringify({choices:[{delta:{content},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');
+    };
+    const result = await runHarness({runId:'plain-'+language,taskId:'plain',workspacePath:'',permission:'read-only',language,
+      provider:{id:'fixture',name:'Fixture',vendor:'openai',apiKey:'test-only',baseUrl:'https://fixture.invalid/v1',models:[{id:'fixture',supportsTools:true}]},
+      modelId:'fixture',messages:[{role:'user',content:'Summarize the findings.'}]});
+    assert.equal(requests.length,1);
+    assert(requests[0].messages[0].content.includes('## '+title));
+    assert.equal(result.content,summary);
+    assert.equal(result.deliveryDetails,'- `main.js`\n- `tools.js`');
+  }
   for (const [language, status, limitations, warnings] of [['zh-CN', 'completed', limitation, ''], ['en', 'partial', 'Code inspected; browser behavior remains unverified.', 'Fix the failed input check before using this result.'], ['en', 'completed', '', '']]) {
     let requests = 0;
     globalThis.fetch = async (_url, options) => {
       requests++; calls++;
       const body = JSON.parse(options.body);
+      if (requests === 1) return new Response(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'discover', type: 'function', function: {
+        name: 'enable_task_tools', arguments: '{"groups":["planning"]}',
+      } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
       const instructions = body.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
       assert.match(instructions, /Result-first delivery:/);
       assert.match(instructions, /Keep each key issue to one or two plain-language sentences/);
@@ -85,7 +112,7 @@ try {
     if (warnings) assert(result.content.includes(warnings), 'important failures or actions remain visible');
     assert.doesNotMatch(result.content, /验证与限制|Verification and limitations/);
     assert(!result.content.includes('const angle'), 'technical analysis is separate from the summary');
-    assert.equal(requests, 1, 'presentation introduces no repair/rewrite model round');
+    assert.equal(requests, 2, 'only discovery plus delivery; no repair/rewrite model round');
   }
 } finally { globalThis.fetch = original; }
 console.log('PASS conversational handoff, routine notes in full reply, essential warnings visible, legacy replies, history/fork/persistence, honest status and no extra model calls. Synthetic provider only.');

@@ -38,12 +38,12 @@
 {
   "mcpServers": {
     "aporiax": {
-      "command": "C:\\Program Files\\AporiaX\\AporiaX.exe",
+      "command": "C:\\Program Files\\AporiaX Local\\AporiaX Local.exe",
       "args": [
-        "C:\\Program Files\\AporiaX\\resources\\control-bridge.cjs",
+        "C:\\Program Files\\AporiaX Local\\resources\\control-bridge.cjs",
         "mcp",
         "--connection",
-        "C:\\Users\\Lan\\AppData\\Roaming\\AporiaX\\local-control\\connections\\CLIENT_ID.json"
+        "C:\\Users\\Example\\AppData\\Roaming\\AporiaX Local\\local-control\\connections\\CLIENT_ID.json"
       ],
       "env": {
         "ELECTRON_RUN_AS_NODE": "1"
@@ -57,8 +57,8 @@
 
 ```toml
 [mcp_servers.aporiax]
-command = "C:\\Program Files\\AporiaX\\AporiaX.exe"
-args = ["C:\\Program Files\\AporiaX\\resources\\control-bridge.cjs", "mcp", "--connection", "C:\\Users\\Lan\\AppData\\Roaming\\AporiaX\\local-control\\connections\\CLIENT_ID.json"]
+command = "C:\\Program Files\\AporiaX Local\\AporiaX Local.exe"
+args = ["C:\\Program Files\\AporiaX Local\\resources\\control-bridge.cjs", "mcp", "--connection", "C:\\Users\\Example\\AppData\\Roaming\\AporiaX Local\\local-control\\connections\\CLIENT_ID.json"]
 
 [mcp_servers.aporiax.env]
 ELECTRON_RUN_AS_NODE = "1"
@@ -149,9 +149,9 @@ node electron/control/bridge/entry.js openapi --connection /absolute/path/to/cli
 Windows 安装版在 PowerShell 中使用桌面给出的实际路径：
 
 ```powershell
-$aporiaExe = 'C:\Program Files\AporiaX\AporiaX.exe'
-$aporiaBridge = 'C:\Program Files\AporiaX\resources\control-bridge.cjs'
-$aporiaConnection = 'C:\Users\Lan\AppData\Roaming\AporiaX\local-control\connections\CLIENT_ID.json'
+$aporiaExe = 'C:\Program Files\AporiaX Local\AporiaX Local.exe'
+$aporiaBridge = 'C:\Program Files\AporiaX Local\resources\control-bridge.cjs'
+$aporiaConnection = 'C:\Users\Example\AppData\Roaming\AporiaX Local\local-control\connections\CLIENT_ID.json'
 $env:ELECTRON_RUN_AS_NODE = '1'
 & $aporiaExe $aporiaBridge status --connection $aporiaConnection
 & $aporiaExe $aporiaBridge workspaces --connection $aporiaConnection

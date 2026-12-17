@@ -1,19 +1,25 @@
-import { projectCloudProvider } from "../shared/cloud-availability.js";
+import { localEdition } from "../shared/desktop-edition.js";
+import {
+  AccountProvider, LocalAccountPanel, AccountSettings, CommunityMarketSettings, PersonalChatGPTPanel,
+  AppUpdateControls, AppUpdateToast, AppUpdateSidebar, updateToastKey, useEditionProviders,
+} from "./online-ui.jsx";
 import { ProviderProtocolFields } from "./settings/ProviderProtocolFields.jsx";
-import { PersonalChatGPTPanel } from './settings/PersonalChatGPTPanel.jsx';
-import './settings/personal-chatgpt.css';
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ScrollFadeSurface } from './components/ScrollFadeSurface.jsx';
 import { ProjectUnderstandingPanel } from "./understanding/ProjectUnderstandingPanel.jsx";
 import { TaskKnowledgeControls } from "./understanding/TaskKnowledgeControls.jsx";
-import { AppUpdateControls, AppUpdateToast, AppUpdateSidebar, updateToastKey } from "./settings/AppUpdateControls.jsx";
 import { buildAnchorRestoreNotice } from "../electron/anchor-restore-notice.js";
-import { taskApprovalMode } from "./state/approval-mode.js";
-import { hasTaskReply } from './state/task-outcome-view.js';
+import { version as appVersion } from "../package.json";
+import { readNewTaskApproval, rememberTaskApproval, taskApprovalMode } from "./state/approval-mode.js";
+import { currentStoppedRun, dismissStoppedRunNotice, hasTaskReply, isStoppedRunNotice } from './state/task-outcome-view.js';
 import { preserveDeliveredReply } from '../shared/reply-delivery.js';
 import { taskExecutionMode } from "./state/execution-mode.js";
 import { reasoningState } from './models/reasoning-state.js';
 import { providerModelsById, buildProviderModels } from "./state/provider-models.js";
+import { taskModelChanged } from "../shared/task-model-selection.js";
+import { adoptPendingSteering, messagesForTurn, nextQueuedMessage, queueUnconsumedGuidance, restoreSteeringState } from "./state/steering-messages.js";
+import { formatRecoverableNotice, mergeRecoverableRunsWithSummary } from "./state/recoverable-runs.js";
+import { projectMessagesForHarnessIpc } from "./state/harness-ipc-messages.js";
 import { ModelVisionSettings } from "./settings/ModelVisionSettings.jsx";
 import { createRoot } from "react-dom/client";
 import ReactMarkdown from "react-markdown";
@@ -53,12 +59,14 @@ import {
   Pause,
   Play,
   Plus,
+  Puzzle,
   RotateCcw,
   Search,
   Settings2,
   ShieldCheck,
   Square,
   SquarePen,
+  Store,
   Moon,
   Sun,
   Trash2,
@@ -93,7 +101,8 @@ import {
   Composer,
   isImageAttachment,
 } from "./composer/Composer.jsx";
-import { Conversation, RouteView } from "./conversation/ConversationViews.jsx";
+import { Conversation, LONG_CONVERSATION_MESSAGES, RouteView } from "./conversation/ConversationViews.jsx";
+import { captureThreadPosition, restoreThreadPosition } from "./conversation/thread-scroll.js";
 import { ConversationSelectionMenu } from "./conversation/ConversationSelectionMenu.jsx";
 import { WorkbenchLayout } from "./workbench/WorkbenchLayout.jsx";
 import { WorkspaceFilePreview } from "./workbench/WorkspaceFilePreview.jsx";
@@ -101,19 +110,20 @@ import { CollapsedDropRail } from "./workbench/CollapsedDropRail.jsx";
 import { WorkbenchContext, useWorkbench } from "./workbench/use-workbench.js";
 import { SettingsPanel } from "./settings/SettingsPanel.jsx";
 import { PermissionsSettings } from "./settings/PermissionsSettings.jsx";
+import { NewTaskPermissions } from "./settings/NewTaskPermissions.jsx";
+import { useTaskApprovalChoice } from "./settings/ApproveAllWarning.jsx";
+import { CreativePluginsSettings } from "./settings/CreativePluginsSettings.jsx";
 import { ExtensionsSettings } from "./settings/ExtensionsSettings.jsx";
 import { ProfessionalRolesSettings } from './settings/ProfessionalRolesSettings.jsx';
-import { LocalAccountPanel } from "./account/LocalAccountPanel.jsx";
-import { AccountSettings } from './settings/AccountSettings.jsx';
 import { PersonalizationSettings } from './settings/PersonalizationSettings.jsx';
 import './settings/dark-settings.css';
 import { useAppearance } from './appearance/useAppearance.js';
 import { ExternalControlPanel } from "./control/ExternalControlPanel.jsx";
-import { AccountProvider, useAccount } from "./account/AccountContext.jsx";
 import { ModelSetupActions } from "./models/ModelSetupActions.jsx";
 import { TutorialLink } from "./help/TutorialLink.jsx";
-import { IconButton, SegmentedControl, Switch } from "./components/Controls.jsx";
+import { IconButton, Switch } from "./components/Controls.jsx";
 import {
+  resolveDesktopPetModel,
   getAvailableModels,
   getDefaultTaskConfig,
   getModel,
@@ -124,22 +134,31 @@ import {
 } from "../electron/harness/builder-count.js";
 import {
   replaceAssistantForRetry,
+  serializeDesktopTaskPreview,
   serializeTaskCache,
+  updateTaskMessageById,
 } from "./state/task-store-core.js";
+import { createTaskCheckpointWriter } from "./state/task-checkpoint-writer.js";
+import { recentPetTaskSummaries } from "../shared/desktop-pet-task-context.js";
+import { createDesktopPetDialogueIndex } from "./state/desktop-pet-dialogue-index.js";
 import {
   executeTaskRetry,
   hasRendererTaskRun,
+  taskContinuationRequest,
 } from "./state/run-retry-core.js";
 import { useTaskStore } from "./state/useTaskStore.js";
 import { useHarnessEvents } from "./hooks/useHarnessEvents.js";
+import { AUTO_RETRY_KEY, AUTO_RETRY_MAX, autoRetryDelay, canResumeAutomatically, createAutoRetryQueue, normalizeAutoRetry } from "./state/automatic-retry.js";
+import { CREATIVE_PLUGINS, CREATIVE_PLUGINS_KEY, isCreativePluginEnabled, normalizeCreativePlugins } from "./state/creative-plugins.js";
 import "./styles.css";
 import "./settings/provider-workbench.css";
 import "./settings/general-workbench.css";
 import "./settings/settings-finishing.css";
+import "./motion.css";
 
-const AgentOffice = React.lazy(() => import('./office/AgentOffice.jsx'));
 
 const STORAGE_KEY = "aporiax.tasks.v1";
+const DESKTOP_TASK_PREVIEW_KEY = "aporiax.desktop-task-preview.v1";
 const SIDEBAR_COLLAPSED_KEY = "aporiax.sidebar-collapsed.v1";
 const SESSION_UI_KEY = "aporiax.session-ui.v1";
 const SETTINGS_PANEL_WIDTH_KEY = "aporiax.settings-panel-width.v1";
@@ -153,7 +172,6 @@ const SESSION_VIEWS = new Set([
   "route",
   "workspace",
   "understanding",
-  "office",
 ]);
 const DEFAULT_SETTINGS_PANEL_WIDTH = 320;
 const DEFAULT_FILES_PANEL_WIDTH = 520;
@@ -209,8 +227,8 @@ function mergeRecoverableRuns(tasks, records, tr) {
       if (existingIndex >= 0) {
         messages[existingIndex] = {
           ...messages[existingIndex],
-          status: "interrupted",
-          error: false,
+          status: ["failed", "partial", "blocked", "needs_input"].includes(record.status) ? record.status : "interrupted",
+          error: record.status === "failed" || Boolean(messages[existingIndex].error),
           content: messages[existingIndex].content || recoveryContent,
           prompt: messages[existingIndex].prompt || record.prompt,
           sourceUserId:
@@ -223,8 +241,8 @@ function mergeRecoverableRuns(tasks, records, tr) {
       messages.push({
         id: record.assistantId,
         role: "assistant",
-        status: "interrupted",
-        error: false,
+        status: ["failed", "partial", "blocked", "needs_input"].includes(record.status) ? record.status : "interrupted",
+        error: record.status === "failed",
         content: recoveryContent,
         prompt: record.prompt || "",
         sourceUserId: record.sourceUserId || "",
@@ -285,6 +303,8 @@ function readSessionUi() {
           : "",
       scrollTop: Math.max(0, Number(parsed.scrollTop) || 0),
       stickToBottom: parsed.stickToBottom === true,
+      scrollAnchor: typeof parsed.scrollAnchor?.id === "string" && Number.isFinite(parsed.scrollAnchor.offset)
+        ? { id: parsed.scrollAnchor.id, offset: parsed.scrollAnchor.offset } : null,
     };
   } catch {
     return null;
@@ -319,22 +339,18 @@ function chooseRestoredTaskId(tasks, preferredId) {
   return records[0]?.id || null;
 }
 
-function threadScrollSnapshot(body) {
-  if (!body) return { scrollTop: 0, stickToBottom: true };
-  return {
-    scrollTop: body.scrollTop,
-    stickToBottom:
-      body.scrollHeight - body.clientHeight - body.scrollTop < 72,
-  };
-}
-
-function readSavedTasks() {
+function readSavedTasks(key = STORAGE_KEY) {
   try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
+    const saved = JSON.parse(localStorage.getItem(key) || "[]");
     return normalizeTaskProjects(Array.isArray(saved) ? saved : []);
   } catch {
     return [];
   }
+}
+
+function readStartupTasks() {
+  return readSavedTasks(window.desktop?.tasks?.patch && localStorage.getItem(DESKTOP_TASK_PREVIEW_KEY) !== null
+    ? DESKTOP_TASK_PREVIEW_KEY : STORAGE_KEY);
 }
 
 function cacheTasksLocally(tasks) {
@@ -376,7 +392,7 @@ function projectIdForWorkspace(workspacePath) {
 }
 
 function normalizeTaskProjects(tasks) {
-  return (tasks || []).map((task) => ({
+  return (tasks || []).map(restoreSteeringState).map((task) => task.workspaceName && task.projectId ? task : ({
     ...task,
     workspaceName:
       task.workspaceName ||
@@ -431,6 +447,53 @@ function AppTitlebar({ onOpenSettings, onOpenControl }) {
   );
 }
 
+// Stable handlers still dispatch to the latest render (no stale task closures).
+function memoPanel(Panel) {
+  const Memo = React.memo(Panel);
+  return function StablePanel(props) {
+    const latest = useRef(props);
+    const callbacks = useRef({});
+    latest.current = props;
+    const values = { ...props };
+    for (const [key,value] of Object.entries(props)) if (typeof value === "function")
+      values[key] = callbacks.current[key] ||= (...args) => latest.current[key]?.(...args);
+    return <Memo {...values} />;
+  };
+}
+function useAnimatedClose(onClose, duration = 135) {
+  const [closing, setClosing] = useState(false);
+  const timerRef = useRef(0);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => () => {
+    if (timerRef.current) window.clearTimeout(timerRef.current);
+  }, []);
+  const requestClose = () => {
+    if (closing) return;
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      closeRef.current?.();
+      return;
+    }
+    setClosing(true);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = 0;
+      closeRef.current?.();
+    }, duration);
+  };
+  return [closing, requestClose];
+}
+const StableSidebar = memoPanel(Sidebar);
+const StableComposer = memoPanel(Composer);
+
+function useTaskMetadata(task) {
+  const ref = useRef();
+  const { messages, ...metadata } = task;
+  const previous = ref.current;
+  if (!previous || Object.keys(metadata).length !== Object.keys(previous).length ||
+      Object.keys(metadata).some(k => metadata[k] !== previous[k])) ref.current = metadata;
+  return ref.current;
+}
+
 function Sidebar({
   tasks,
   activeTaskId,
@@ -444,6 +507,7 @@ function Sidebar({
   searchOpen,
   onToggleSearch,
   onOpenAccountSettings,
+  collapsed = false,
 }) {
   const { tr } = useI18n();
   const [query, setQuery] = useState("");
@@ -526,7 +590,7 @@ function Sidebar({
   };
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" data-collapsed={collapsed ? "true" : undefined} aria-hidden={collapsed || undefined}>
       <div className="sidebar-top">
         <div className="sidebar-heading">
           <span>{tr("项目", "Projects")}</span>
@@ -699,9 +763,9 @@ function Sidebar({
             {tr("在资源管理器中打开", "Open in File Explorer")}
           </button>
           <div className="sidebar-context-divider" />
-          <button type="button" role="menuitem" disabled={!contextTask.workspacePath} onClick={() => { onToggleKnowledge(contextTask.id); setContextMenu(null); }}>
+          {onToggleKnowledge && <button type="button" role="menuitem" disabled={!contextTask.workspacePath} onClick={() => { onToggleKnowledge(contextTask.id); setContextMenu(null); }}>
             <Brain size={15} />{contextTask.knowledgeEnabled ? tr("关闭项目知识", "Disable project knowledge") : tr("开启项目知识", "Enable project knowledge")}
-          </button>
+          </button>}
           <button
             className="danger"
             type="button"
@@ -745,6 +809,7 @@ function Sidebar({
 
 function NewTaskModal({
   providers,
+  showProjectKnowledge,
   projects = [],
   initialProjectId = "",
   onClose,
@@ -763,22 +828,32 @@ function NewTaskModal({
     initialProject?.name || "",
   );
   const [title, setTitle] = useState("");
-  const [config, setConfig] = useState(() =>
-    getDefaultTaskConfig(providers),
+  const [config, setConfig] = useState(() => ({
+    ...getDefaultTaskConfig(providers),
+    ...readNewTaskApproval(),
+  }));
+  const approvalMode = taskApprovalMode(config);
+  const initialApproval = useRef(approvalMode);
+  const { selectApproval, warning: approvalWarning } = useTaskApprovalChoice(
+    { id: "new-task-draft", executionMode: config.executionMode },
+    approvalMode,
+    patch => setConfig(current => ({ ...current, ...patch })),
+    { draft: true },
   );
   const [selectingFolder, setSelectingFolder] = useState(false);
   const [knowledge, setKnowledge] = useState({ knowledgeEnabled: false, knowledgeProjectId: "" });
   useEffect(() => { setKnowledge({ knowledgeEnabled: false, knowledgeProjectId: "" }); }, [workspacePath]);
   const titleRef = useRef(null);
   const hasModels = getAvailableModels(providers).length > 0;
+  const [closing, requestClose] = useAnimatedClose(onClose);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !approvalWarning && !event.defaultPrevented) requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, approvalWarning, closing]);
 
   const selectWorkspace = async () => {
     setSelectingFolder(true);
@@ -818,9 +893,11 @@ function NewTaskModal({
   const submit = (event) => {
     event.preventDefault();
     const trimmedTitle = title.trim();
-    if ((!workspacePath && !trimmedTitle) || !hasModels) return;
+    if ((!workspacePath && !trimmedTitle) || !hasModels || approvalWarning) return;
+    if (approvalMode !== initialApproval.current) rememberTaskApproval(config);
     onCreate({
       ...config,
+      approvalMode,
       ...knowledge,
       title:
         trimmedTitle ||
@@ -838,15 +915,16 @@ function NewTaskModal({
   return (
     <div
       className="modal-backdrop"
+      data-closing={closing ? "true" : undefined}
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <form className="new-task-modal" onSubmit={submit}>
         <div className="modal-header">
           <h2>{tr("新建任务", "New task")}</h2>
-          <IconButton label={tr("关闭", "Close")} type="button" onClick={onClose}>
+          <IconButton label={tr("关闭", "Close")} type="button" onClick={requestClose}>
             <X size={18} />
           </IconButton>
         </div>
@@ -936,53 +1014,14 @@ function NewTaskModal({
             />
           </section>
 
-          <TaskKnowledgeControls workspacePath={workspacePath} enabled={knowledge.knowledgeEnabled} projectId={knowledge.knowledgeProjectId} onChange={(patch) => setKnowledge((current) => ({ ...current, ...patch }))} />
+          {showProjectKnowledge && <TaskKnowledgeControls workspacePath={workspacePath} enabled={knowledge.knowledgeEnabled} projectId={knowledge.knowledgeProjectId} onChange={(patch) => setKnowledge((current) => ({ ...current, ...patch }))} />}
 
-          <section className="form-section">
-            <label className="field-label">{tr("文件权限", "File access")}</label>
-            <SegmentedControl
-              value={config.permission}
-              ariaLabel={tr("文件权限", "File access")}
-              options={[
-                { value: "read-only", label: tr("只读", "Read only") },
-                { value: "workspace-write", label: tr("工作区读写", "Workspace write") },
-              ]}
-              onChange={(permission) =>
-                setConfig((current) => ({ ...current, permission }))
-              }
-            />
-          </section>
-
-          <section className="form-section configuration-card">
-            <div className="config-row approval-mode-config">
-              <div className="config-copy">
-                <div className="config-title">
-                  <ShieldCheck size={16} />
-                  <span>{tr("命令自动执行", "Automatic command execution")}</span>
-                </div>
-                <p>
-                  {tr(
-                    "默认全自动，无需首次批准。命令、文件读取、网络及发布操作使用本机权限；越界/不明删除仍询问。脚本和 MCP 的间接行为无法保证拦截。",
-                    "Full auto by default, without first-use approval. Commands, file reads, network and publishing use host authority. External/ambiguous deletion still asks; indirect script/MCP effects cannot be guaranteed blocked.",
-                  )}
-                </p>
-              </div>
-              <SegmentedControl
-                value={taskApprovalMode(config.approvalMode)}
-                ariaLabel={tr("审批模式", "Approval mode")}
-                options={[
-                  { value: "full-auto", label: tr("全自动", "Full auto") },
-                  { value: "smart-auto", label: tr("智能", "Smart") },
-                  { value: "manual", label: tr("手动", "Manual") },
-                ]}
-                onChange={(approvalMode) => setConfig((current) => ({ ...current, approvalMode }))}
-              />
-            </div>
-          </section>
+          <NewTaskPermissions hasWorkspace={Boolean(workspacePath)} permission={config.permission} approvalMode={approvalMode}
+            onPermission={permission => setConfig(current => ({ ...current, permission }))} onApproval={selectApproval} />
         </div>
 
         <div className="modal-footer">
-          <button className="secondary-button" type="button" onClick={onClose}>
+          <button className="secondary-button" type="button" onClick={requestClose}>
             {tr("取消", "Cancel")}
           </button>
           <button
@@ -996,6 +1035,7 @@ function NewTaskModal({
           </button>
         </div>
       </form>
+      {approvalWarning}
     </div>
   );
 }
@@ -1027,16 +1067,20 @@ function RenameTaskModal({ task, onClose, onRename }) {
   const { tr } = useI18n();
   const [title, setTitle] = useState(task.title || "");
   const inputRef = useRef(null);
+  const [closing, requestClose] = useAnimatedClose(onClose);
 
   useEffect(() => {
     inputRef.current?.focus();
     inputRef.current?.select();
+  }, []);
+
+  useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, closing]);
 
   const submit = (event) => {
     event.preventDefault();
@@ -1046,14 +1090,21 @@ function RenameTaskModal({ task, onClose, onRename }) {
   };
 
   return (
-    <div className="modal-backdrop">
+    <div
+      className="modal-backdrop"
+      data-closing={closing ? "true" : undefined}
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) requestClose();
+      }}
+    >
       <form className="rename-task-modal" onSubmit={submit}>
         <div className="modal-header">
           <div>
             <h2>{tr("重命名任务", "Rename task")}</h2>
             <p>{tr("任务记录和工作目录不会发生变化。", "Task history and workspace will not change.")}</p>
           </div>
-          <IconButton label={tr("关闭", "Close")} type="button" onClick={onClose}>
+          <IconButton label={tr("关闭", "Close")} type="button" onClick={requestClose}>
             <X size={18} />
           </IconButton>
         </div>
@@ -1071,7 +1122,7 @@ function RenameTaskModal({ task, onClose, onRename }) {
           />
         </div>
         <div className="modal-footer">
-          <button className="secondary-button" type="button" onClick={onClose}>
+          <button className="secondary-button" type="button" onClick={requestClose}>
             {tr("取消", "Cancel")}
           </button>
           <button className="primary-button" type="submit" disabled={!title.trim()}>
@@ -1085,21 +1136,23 @@ function RenameTaskModal({ task, onClose, onRename }) {
 
 function DeleteTaskModal({ task, onClose, onDelete }) {
   const { tr } = useI18n();
+  const [closing, requestClose] = useAnimatedClose(onClose);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, closing]);
 
   return (
     <div
       className="modal-backdrop delete-task-backdrop"
+      data-closing={closing ? "true" : undefined}
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <section
@@ -1126,7 +1179,7 @@ function DeleteTaskModal({ task, onClose, onDelete }) {
           )}
         </p>
         <div className="delete-task-actions">
-          <button className="secondary-button" type="button" onClick={onClose}>
+          <button className="secondary-button" type="button" onClick={requestClose}>
             {tr("取消", "Cancel")}
           </button>
           <button className="delete-task-confirm" type="button" onClick={onDelete}>
@@ -1419,6 +1472,7 @@ function AnchorHistory({
 
 function TaskWorkspace({
   task,
+  creativePlugins,
   roleCreationRequest,
   onRoleCreationConsumed,
   clarificationFocus,
@@ -1433,6 +1487,9 @@ function TaskWorkspace({
   onPause,
   onResume,
   onRetry,
+  onDismissStoppedNotice,
+  pendingAutomaticRetry,
+  onCancelAutomaticRetry,
   onRevert,
   onRestoreAnchor,
   onRestoreTurnAnchor,
@@ -1458,11 +1515,26 @@ function TaskWorkspace({
   storageReady = true,
 }) {
   const { tr } = useI18n();
-  const restoreForTask = restoredSession?.taskId === task.id;
-  const workbench = useWorkbench(task);
-  const [activeView, setActiveView] = useState(() =>
-    restoreForTask ? restoredSession.view : "dialogue",
-  );
+  const viewEnabled = view => isCreativePluginEnabled(creativePlugins, view);
+  const restoreForTask = restoredSession?.taskId === task.id && viewEnabled(restoredSession.view);
+  const workbench = useWorkbench(task, creativePlugins);
+  const composerTask = useTaskMetadata(task);
+  const [viewState, setViewState] = useState(() => {
+    const view = restoreForTask ? restoredSession.view : "dialogue";
+    return { taskId: task.id, view, visited: new Set([view]) };
+  });
+  const sameViewTask = viewState.taskId === task.id;
+  const activeView = sameViewTask && viewEnabled(viewState.view) ? viewState.view : "dialogue";
+  const hasVisitedView = view => viewEnabled(view) && (view === activeView || (sameViewTask && viewState.visited.has(view)));
+  const setActiveView = requestedView => setViewState(current => {
+    const view = viewEnabled(requestedView) ? requestedView : "dialogue";
+    if (current.taskId === task.id && current.view === view) return current;
+    return { taskId: task.id, view, visited: new Set([...(current.taskId === task.id ? current.visited : []), view]) };
+  });
+  const [fullHistoryTasks, setFullHistoryTasks] = useState(() => new Set());
+  const longConversation = task.messages.length >= LONG_CONVERSATION_MESSAGES;
+  const deferOffscreenTurns = longConversation && !fullHistoryTasks.has(task.id);
+  // Consent is per task and per app session; never reopen WebGL automatically after a crash.
   const [workspaceFocusPath, setWorkspaceFocusPath] = useState(() =>
     restoreForTask ? restoredSession.workspaceFocusPath || "" : "",
   );
@@ -1480,6 +1552,17 @@ function TaskWorkspace({
   const [selectionMenuOpen, setSelectionMenuOpen] = useState(false);
   const [knowledgeDialogOpen, setKnowledgeDialogOpen] = useState(false);
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
+  useEffect(() => {
+    setViewState(current => {
+      const view = viewEnabled(current.view) ? current.view : "dialogue";
+      const visited = new Set([...current.visited].filter(viewEnabled));
+      if (view === current.view && visited.size === current.visited.size) return current;
+      return { ...current, view, visited: visited.add(view) };
+    });
+    setViewMenu(current => current && !viewEnabled(current.id) ? null : current);
+    if (!viewEnabled("understanding")) setKnowledgeDialogOpen(false);
+    if (!viewEnabled("route")) setRouteDialogOpen(false);
+  }, [creativePlugins]);
   const [anchorVisible, setAnchorVisible] = useState(() => {
     try { return localStorage.getItem(WORKSPACE_ANCHOR_VISIBLE_KEY) === "true"; }
     catch { return false; }
@@ -1494,12 +1577,14 @@ function TaskWorkspace({
   );
   const moreMenuRef = useRef(null);
   const threadBodyRef = useRef(null);
+  const handledNotificationFocus = useRef(null);
   const viewScrollMemoryRef = useRef((() => {
     const memory = new Map();
     if (restoreForTask) {
       memory.set(`${task.id}:${restoredSession.view}`, {
         top: restoredSession.scrollTop,
         stickToBottom: restoredSession.stickToBottom,
+        anchor: restoredSession.scrollAnchor,
       });
     }
     return memory;
@@ -1508,6 +1593,9 @@ function TaskWorkspace({
     restoreForTask ? restoredSession.stickToBottom : true,
   );
   const restoreOnceRef = useRef(true);
+  const scrollScopeRef = useRef(null);
+  const scrollFrameRef = useRef(null);
+  const pendingScrollRestore = useRef(null);
   const persistTimerRef = useRef(null);
   const latestMessage = task.messages.at(-1);
   const latestMessageContentLength =
@@ -1538,18 +1626,29 @@ function TaskWorkspace({
       return;
     }
     restoreOnceRef.current = false;
-    setActiveView("dialogue");
-    setWorkspaceFocusPath("");
+    if (!sameViewTask) {
+      setActiveView("dialogue");
+      setWorkspaceFocusPath("");
+    }
   }, [task.id, storageReady]);
+
+  const rememberThreadPosition = () => {
+    const body = threadBodyRef.current;
+    if (!body) return null;
+    const memory = captureThreadPosition(body, activeView === "dialogue" && longConversation);
+    viewScrollMemoryRef.current.set(`${task.id}:${activeView}`, memory);
+    if (activeView === "dialogue") dialogueFollowRef.current = memory.stickToBottom;
+    return memory;
+  };
 
   const flushSession = () => {
     if (!onPersistSession) return;
-    const body = threadBodyRef.current;
+    const memory = rememberThreadPosition();
     onPersistSession({
       taskId: task.id,
       view: activeView,
       workspaceFocusPath,
-      ...(body ? threadScrollSnapshot(body) : {}),
+      ...(memory ? { scrollTop: memory.top, stickToBottom: memory.stickToBottom, scrollAnchor: memory.anchor } : {}),
     });
   };
 
@@ -1572,7 +1671,6 @@ function TaskWorkspace({
       window.removeEventListener("pagehide", handleHide);
       window.removeEventListener("beforeunload", handleHide);
       document.removeEventListener("visibilitychange", handleVisibility);
-      handleHide();
     };
   }, [task.id, activeView, workspaceFocusPath]);
 
@@ -1583,30 +1681,51 @@ function TaskWorkspace({
     );
   }, [settingsPanelWidth]);
 
-  useEffect(() => {
-    const frame = window.requestAnimationFrame(() => {
-      const body = threadBodyRef.current;
-      if (body) {
-        const memory = viewScrollMemoryRef.current.get(
-          `${task.id}:${activeView}`,
-        );
-        if (!memory) {
-          body.scrollTop =
-            activeView === "dialogue" ? body.scrollHeight : 0;
-          if (activeView === "dialogue") dialogueFollowRef.current = true;
-        } else {
-          body.scrollTop = memory.stickToBottom
-            ? body.scrollHeight
-            : Math.min(memory.top, body.scrollHeight);
-          if (activeView === "dialogue") {
-            dialogueFollowRef.current = memory.stickToBottom;
-          }
+  const scrollScope = `${task.id}:${activeView}`;
+  const dialoguePaintMode = activeView === "dialogue" && deferOffscreenTurns;
+  useLayoutEffect(() => {
+    scrollScopeRef.current = scrollScope;
+    const memory = viewScrollMemoryRef.current.get(scrollScope);
+    const body = threadBodyRef.current;
+    const dialogue = activeView === "dialogue";
+    const waitForMeasuredTurns = dialogue && longConversation && memory?.anchor && !memory.stickToBottom;
+    const previousOverflowAnchor = body?.style.overflowAnchor;
+    let frame;
+    function stopRestoring() {
+      window.cancelAnimationFrame(frame);
+      if (pendingScrollRestore.current !== stopRestoring) return;
+      pendingScrollRestore.current = null;
+      body.style.overflowAnchor = previousOverflowAnchor;
+    }
+    // A skipped turn initially has an estimated height. Re-check the same
+    // anchor as the viewport gets real geometry, without fighting user input.
+    if (body && waitForMeasuredTurns) {
+      pendingScrollRestore.current = stopRestoring;
+      body.style.overflowAnchor = "none";
+    }
+    restoreThreadPosition(body, memory, dialogue);
+    if (activeView === "dialogue") dialogueFollowRef.current = memory?.stickToBottom ?? true;
+    let pass = 0;
+    const settle = () => {
+      if (pendingScrollRestore.current === stopRestoring) {
+        const moved = restoreThreadPosition(body, memory, dialogue);
+        if (++pass < 4 && (pass === 1 || moved > 1)) {
+          frame = window.requestAnimationFrame(settle);
+          return;
         }
+        stopRestoring();
       }
       flushSession();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [activeView, task.id]);
+    };
+    frame = window.requestAnimationFrame(settle);
+    return () => {
+      stopRestoring();
+      if (scrollFrameRef.current !== null) {
+        window.cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
+      }
+    };
+  }, [scrollScope, dialoguePaintMode]);
 
   useEffect(() => {
     if (activeView !== "dialogue" || !dialogueFollowRef.current) {
@@ -1658,15 +1777,8 @@ function TaskWorkspace({
   }, [viewMenu]);
 
   const switchView = (nextView) => {
-    if (nextView === activeView) return;
-    const body = threadBodyRef.current;
-    if (body) {
-      viewScrollMemoryRef.current.set(`${task.id}:${activeView}`, {
-        top: body.scrollTop,
-        stickToBottom:
-          body.scrollHeight - body.clientHeight - body.scrollTop < 72,
-      });
-    }
+    if (nextView === activeView || !viewEnabled(nextView)) return;
+    rememberThreadPosition();
     setActiveView(nextView);
   };
 
@@ -1677,6 +1789,7 @@ function TaskWorkspace({
   };
 
   const openInSidebar = (viewId) => {
+    if (!viewEnabled(viewId)) { setViewMenu(null); return; }
     if (["workspace", "understanding"].includes(viewId) && !task.workspacePath) {
       onSelectWorkspace();
       setViewMenu(null);
@@ -1729,15 +1842,27 @@ function TaskWorkspace({
   };
 
   useEffect(() => {
-    if (clarificationFocus?.taskId !== task.id) return;
-    setActiveView("dialogue");
+    if (clarificationFocus?.taskId !== task.id || handledNotificationFocus.current === clarificationFocus) return;
+    if (activeView !== "dialogue") {
+      setActiveView("dialogue");
+      return;
+    }
     const frame = requestAnimationFrame(() => {
-      const card = document.getElementById("clarification-" + clarificationFocus.questionId);
-      card?.scrollIntoView({ block: "center" });
-      card?.querySelector("input, textarea, button")?.focus({ preventScroll: true });
+      handledNotificationFocus.current = clarificationFocus;
+      const { questionId, approvalId, assistantId } = clarificationFocus;
+      const thread = threadBodyRef.current?.querySelector(".dialogue-panel.active");
+      const card = questionId ? document.getElementById("clarification-" + questionId)
+        : approvalId ? thread?.querySelector(`[data-approval-id="${CSS.escape(approvalId)}"]`) || thread?.querySelector(".approval-card")
+        : null;
+      const turn = assistantId && thread?.querySelector(`[data-thread-turn="${CSS.escape(assistantId)}"]`);
+      if (card || turn) {
+        pendingScrollRestore.current?.();
+        (card || turn).scrollIntoView({ block: "center" });
+      }
+      if (questionId) card?.querySelector("input, textarea, button")?.focus({ preventScroll: true });
     });
     return () => cancelAnimationFrame(frame);
-  }, [clarificationFocus, task.id]);
+  }, [clarificationFocus, task.id, activeView]);
   const anchorToggle = <button className="workspace-anchor-toggle" type="button" aria-pressed={anchorVisible} aria-label={anchorVisible ? tr("隐藏 Anchor 快照", "Hide Anchor snapshots") : tr("显示 Anchor 快照", "Show Anchor snapshots")} title={anchorVisible ? tr("隐藏 Anchor 快照", "Hide Anchor snapshots") : tr("显示 Anchor 快照", "Show Anchor snapshots")} onClick={toggleAnchor}><History size={14} /><span>Anchor</span></button>;
 
   const workbenchBuiltins = {
@@ -1781,11 +1906,19 @@ function TaskWorkspace({
     ),
   };
 
-  return (
-    <WorkbenchContext.Provider value={{ ...workbench, addFileToChat: path => {
+  const benchRef = useRef(workbench);
+  benchRef.current = workbench;
+  const linkActions = useMemo(() => ({
+    task: { id: task.id },
+    openHref: (...args) => benchRef.current.openHref(...args),
+    openFile: (...args) => benchRef.current.openFile(...args),
+    addFileToChat: path => {
       setActiveView('dialogue');
       setQuoteRequest({ taskId: task.id, kind: 'file', path });
-    } }}>
+    },
+  }), [task.id]);
+  return (
+    <WorkbenchContext.Provider value={linkActions}>
     <div className={`task-workspace${workbench.layout.open ? " workbench-open" : ""}`}>
       <section className="thread">
         <header className="thread-header">
@@ -1801,7 +1934,7 @@ function TaskWorkspace({
                 <PanelLeftClose size={17} />
               )}
             </IconButton>
-            <IconButton
+            {(viewEnabled("workspace") || !task.workspacePath) && <IconButton
               label={
                 task.workspacePath
                   ? tr("浏览工作区文件", "Browse workspace files")
@@ -1824,7 +1957,7 @@ function TaskWorkspace({
               ) : (
                 <Folder size={17} />
               )}
-            </IconButton>
+            </IconButton>}
             <div className="thread-heading-copy">
               <h1>{task.title}</h1>
             </div>
@@ -1873,6 +2006,23 @@ function TaskWorkspace({
               </IconButton>
               {moreMenuOpen && (
                 <div className="task-more-menu" role="menu">
+                  {longConversation && <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      rememberThreadPosition();
+                      setFullHistoryTasks(current => {
+                        const next = new Set(current);
+                        if (next.has(task.id)) next.delete(task.id);
+                        else next.add(task.id);
+                        return next;
+                      });
+                      setMoreMenuOpen(false);
+                    }}
+                  >
+                    <MessageSquare size={15} />
+                    {deferOffscreenTurns ? tr("完整渲染对话", "Render full conversation") : tr("启用长对话流畅模式", "Optimize long conversations")}
+                  </button>}
                   <button
                     type="button"
                     role="menuitem"
@@ -1884,7 +2034,7 @@ function TaskWorkspace({
                     <SquarePen size={15} />
                     {tr("重命名任务", "Rename task")}
                   </button>
-                  <button
+                  {viewEnabled("workspace") && <button
                     type="button"
                     role="menuitem"
                     disabled={!task.workspacePath}
@@ -1892,7 +2042,7 @@ function TaskWorkspace({
                   >
                     <Files size={15} />
                     {tr("文件与代码", "Files and code")}
-                  </button>
+                  </button>}
                   {TASK_SETTINGS_SIDEBAR_ENABLED && <button type="button" role="menuitem" onClick={showSettingsPanel}>
                     <Settings2 size={15} />
                     {tr("任务设置", "Task settings")}
@@ -1941,10 +2091,7 @@ function TaskWorkspace({
         <nav className="thread-view-tabs" aria-label={tr("任务视图", "Task views")}>
           {[
             { id: "dialogue", label: tr("对话", "Dialogue") },
-            { id: "route", label: tr("执行记录", "Route") },
-            { id: "workspace", label: tr("工作区", "Workspace") },
-            { id: "understanding", label: tr("项目知识", "Understanding") },
-            { id: "office", label: tr("Agent 工位", "Agent office") },
+            ...CREATIVE_PLUGINS.filter(plugin => viewEnabled(plugin.id)).map(plugin => ({ id: plugin.id, label: tr(plugin.zh, plugin.en) })),
           ].map((view) => (
             <button
               className={activeView === view.id ? "active" : ""}
@@ -1961,7 +2108,7 @@ function TaskWorkspace({
                 switchView(view.id);
               }}
               onContextMenu={(event) => {
-                if (["dialogue", "office"].includes(view.id)) return;
+                if (view.id === "dialogue") return;
                 event.preventDefault();
                 if (
                   ["workspace", "understanding"].includes(view.id) &&
@@ -2000,16 +2147,32 @@ function TaskWorkspace({
         <div
           ref={threadBodyRef}
           className={`thread-body ${activeView}-mode`}
+          onWheelCapture={() => pendingScrollRestore.current?.()}
+          onPointerDownCapture={() => pendingScrollRestore.current?.()}
+          onTouchStartCapture={() => pendingScrollRestore.current?.()}
+          onKeyDownCapture={event => {
+            if (["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "].includes(event.key)) {
+              pendingScrollRestore.current?.();
+            }
+          }}
           onScroll={(event) => {
+            if (pendingScrollRestore.current) return;
             const body = event.currentTarget;
             if (activeView === "dialogue") {
               dialogueFollowRef.current =
                 body.scrollHeight - body.clientHeight - body.scrollTop < 72;
             }
+            if (scrollFrameRef.current === null) {
+              const scrolledScope = scrollScope;
+              scrollFrameRef.current = window.requestAnimationFrame(() => {
+                scrollFrameRef.current = null;
+                if (scrollScopeRef.current === scrolledScope) rememberThreadPosition();
+              });
+            }
             scheduleSessionFlush();
           }}
         >
-          <div
+          {hasVisitedView("dialogue") && <div
             className={`thread-view-panel dialogue-panel ${
               activeView === "dialogue" ? "active" : ""
             }`}
@@ -2018,11 +2181,13 @@ function TaskWorkspace({
             <ConversationSelectionMenu key={task.id} onNotice={onNotice} onOpenChange={setSelectionMenuOpen} onQuote={(text) => setQuoteRequest({ taskId: task.id, text })}>
             <Conversation
               task={task}
+              deferOffscreenTurns={deferOffscreenTurns}
               isRunning={isRunning}
               approval={approval}
               approvalResponding={approvalResponding}
               onRespondApproval={onRespondApproval}
               onRetry={onRetry}
+              onDismissStoppedNotice={storageReady ? onDismissStoppedNotice : null}
               onRevert={onRevert}
               onRestoreTurnAnchor={onRestoreTurnAnchor}
               onConfirmChanges={onConfirmChanges}
@@ -2030,14 +2195,16 @@ function TaskWorkspace({
               onNotice={onNotice}
             />
             </ConversationSelectionMenu>
-          </div>
-          <div
+          </div>}
+          {hasVisitedView("route") && <div
+            key={`${task.id}:route`}
             className={`thread-view-panel route-panel ${
               activeView === "route" ? "active" : ""
             }`}
             aria-hidden={activeView !== "route"}
           >
             <RouteView
+              isVisible={activeView === "route"}
               onContinueAgent={(content) => onSend(content, [], { taskId: task.id })}
               onDialogChange={setRouteDialogOpen}
               key={task.id}
@@ -2050,8 +2217,9 @@ function TaskWorkspace({
               onSaveChanges={onSaveChanges}
               onNotice={onNotice}
             />
-          </div>
-          <div
+          </div>}
+          {hasVisitedView("workspace") && <div
+            key={`${task.id}:workspace`}
             className={`thread-view-panel workspace-panel ${
               activeView === "workspace" ? "active" : ""
             }`}
@@ -2073,8 +2241,9 @@ function TaskWorkspace({
                 renderPreview={(path, revision) => <WorkspaceFilePreview path={path} revision={revision} task={task} workbench={workbench} onNotice={onNotice} />}
               />
             </div>
-          </div>
-          <div
+          </div>}
+          {hasVisitedView("understanding") && <div
+            key={`${task.id}:understanding`}
             className={`thread-view-panel understanding-panel ${
               activeView === "understanding" ? "active" : ""
             }`}
@@ -2088,27 +2257,24 @@ function TaskWorkspace({
               refreshToken={task.understandingRevision || 0}
               onNotice={onNotice}
               onOpenFile={(path) => {
+                if (!viewEnabled("workspace")) { void workbench.openFile(path); return; }
                 setWorkspaceFocusPath(path);
                 switchView("workspace");
               }}
             />
-          </div>
-          {activeView === "office" && <div className="thread-view-panel office-panel active">
-            <React.Suspense fallback={<p role="status">{tr("正在打开工位…", "Opening the office…")}</p>}>
-              <AgentOffice key={task.id} task={task} isRunning={isRunning} isPaused={isPaused} approval={approval} theme={theme}
-                onChat={roleId => workbench.open('teamchat', { roomId: roleId ? `role:${roleId}` : '', revision: Date.now() })}
-                onBack={() => switchView("dialogue")} onRoute={() => switchView("route")}
-                onSend={onSend} onStop={onStop} onPause={onPause} onResume={onResume} />
-            </React.Suspense>
           </div>}
         </div>
         </ScrollFadeSurface>
 
         {activeView === "understanding" && <div className="knowledge-return"><span>{isRunning ? tr("任务仍在运行，可随时返回对话", "Task is running. Return to chat at any time.") : tr("按知识项目独立保存，任务按需读取", "Saved per project; read by tasks on demand")}</span><button type="button" onClick={() => switchView("dialogue")}><MessageSquare size={14} />{tr("返回对话", "Back to chat")}</button></div>}
-        <Composer
+        {pendingAutomaticRetry && <div className="knowledge-return" data-testid="automatic-retry-pending">
+          <span role="status">{tr("等待自动续跑（{attempt}/{limit}）", "Waiting to resume automatically ({attempt}/{limit})", pendingAutomaticRetry)}</span>
+          <button type="button" onClick={onCancelAutomaticRetry}>{tr("取消自动重试", "Cancel auto-retry")}</button>
+        </div>}
+        <StableComposer
           quoteRequest={quoteRequest}
-          collapsed={["understanding", "office"].includes(activeView)}
-          task={task}
+          collapsed={activeView === "understanding"}
+          task={composerTask}
           providers={providers}
           onSend={onSend}
           onStop={onStop}
@@ -2194,7 +2360,7 @@ function TaskWorkspace({
 
 function Toast({ message }) {
   if (!message) return null;
-  return <div className="toast">{message}</div>;
+  return <div className="toast" role="status" aria-live="polite">{message}</div>;
 }
 
 function summarizeCompletionContent(content, fallback) {
@@ -2325,7 +2491,7 @@ function ProviderManagerModal({
 }) {
   const { tr } = useI18n();
   const customProviders = providers.filter((provider) => !provider.managed && provider.id !== "aporia-cloud");
-  const hasPersonalChatGPT = providers.some(provider => provider.id === 'chatgpt-personal');
+  const hasPersonalChatGPT = !localEdition && providers.some(provider => provider.id === 'chatgpt-personal');
   const [personalSelected, setPersonalSelected] = useState(!startAdding && !customProviders.length && hasPersonalChatGPT);
   const [form, setForm] = useState(() =>
     !startAdding && customProviders[0] ? providerToForm(customProviders[0]) : emptyProviderForm(),
@@ -2705,6 +2871,10 @@ function ProviderManagerModal({
 
 function ApplicationSettingsModal({
   task,
+  creativePlugins,
+  onCreativePluginChange,
+  automaticRetry,
+  onAutomaticRetryChange,
   onUpdateTask,
   onCreateRoleWithAgent,
   onCreateThemeWithAgent,
@@ -2725,21 +2895,41 @@ function ApplicationSettingsModal({
 }) {
   const { tr } = useI18n();
   const [section, setSection] = useState(initialSection);
+  const [closing, setClosing] = useState(false);
+  const closeTimerRef = useRef(0);
+  const requestClose = () => {
+    if (closing) return;
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = 0;
+      onClose();
+    }, 135);
+  };
+
+  useEffect(() => () => {
+    if (closeTimerRef.current) window.clearTimeout(closeTimerRef.current);
+  }, []);
 
   useEffect(() => {
     const handleKeyDown = (event) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") requestClose();
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
+  }, [onClose, closing]);
 
   return (
     <div
       className="modal-backdrop application-settings-backdrop"
+      data-closing={closing ? "true" : undefined}
       role="presentation"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) requestClose();
       }}
     >
       <section
@@ -2760,7 +2950,7 @@ function ApplicationSettingsModal({
               <p>{tr("应用偏好与本地能力", "Application preferences and local capabilities")}</p>
             </div>
           </div>
-          <IconButton label={tr("关闭设置", "Close settings")} onClick={onClose}>
+          <IconButton label={tr("关闭设置", "Close settings")} onClick={requestClose}>
             <X size={18} />
           </IconButton>
         </header>
@@ -2786,9 +2976,9 @@ function ApplicationSettingsModal({
               <KeyRound size={16} />
               {tr("模型与 API", "Models & APIs")}
             </button>
-            <button type="button" className={section === 'account' ? 'active' : ''} onClick={() => setSection('account')}>
+            {!localEdition && <button type="button" className={section === 'account' ? 'active' : ''} onClick={() => setSection('account')}>
               <Users size={16} />{tr('账户', 'Account')}
-            </button>
+            </button>}
             <button type="button" className={section === 'personalization' ? 'active' : ''} onClick={() => setSection('personalization')}>
               <Palette size={16} />{tr('个性化', 'Personalization')}
             </button>
@@ -2806,6 +2996,12 @@ function ApplicationSettingsModal({
             <button type="button" className={section === 'permissions' ? 'active' : ''} onClick={() => setSection('permissions')}>
               <ShieldCheck size={16} />{tr('权限与审批', 'Permissions & approvals')}
             </button>
+            <button type="button" className={section === 'creative-plugins' ? 'active' : ''} onClick={() => setSection('creative-plugins')}>
+              <Puzzle size={16} />{tr('创意插件', 'Creative plugins')}
+            </button>
+            {!localEdition && <button type="button" className={section === 'community-market' ? 'active' : ''} onClick={() => setSection('community-market')}>
+              <Store size={16} />{tr('社区插件市场', 'Community Marketplace')}
+            </button>}
             <button
               type="button"
               className={section === "about" ? "active" : ""}
@@ -2817,9 +3013,10 @@ function ApplicationSettingsModal({
           </nav>
 
           <main className={`application-settings-content ${section}-section`}>
+            <div key={section} className="settings-section-stage">
             {section === 'personalization' ? <PersonalizationSettings appearance={appearance} theme={theme} onCreateWithAgent={onCreateThemeWithAgent} /> : section === 'account' ? <AccountSettings /> : section === "permissions" ? (
               <PermissionsSettings task={task} onUpdateTask={onUpdateTask} sandboxStatus={sandboxStatus} sandboxPreparing={sandboxPreparing} onPrepareSandbox={onPrepareSandbox} />
-            ) : section === "agents" ? (
+            ) : section === "creative-plugins" ? <CreativePluginsSettings preferences={creativePlugins} onChange={onCreativePluginChange} /> : section === "community-market" ? <CommunityMarketSettings /> : section === "agents" ? (
               <ProfessionalRolesSettings task={task} providers={providers} onUpdateTask={onUpdateTask} onCreateWithAgent={onCreateRoleWithAgent} />
             ) : section === "general" ? (
               <>
@@ -2878,6 +3075,35 @@ function ApplicationSettingsModal({
                       <span>{tr("夜间", "Dark")}</span>
                       {theme === "dark" && <Check size={14} />}
                     </button>
+                  </div>
+                </section>
+
+                <section className="preference-card auto-retry-preference">
+                  <div className="auto-retry-heading">
+                    <div className="preference-card-heading">
+                      <span><RotateCcw size={17} /></span>
+                      <div>
+                        <strong>{tr("任务自动重试", "Automatic task retry")}</strong>
+                        <p>{tr("仅控制整轮任务失败后从检查点自动续跑的次数（不含首次运行）。断网重连等待与单次请求临时恢复由运行控制独立处理，不消耗此处次数；登录失效、额度不足或手动停止不会自动重试。退出应用后停止重试。", "Controls only full-turn checkpoint auto-retries after failure (excluding the initial run). Network reconnect waits and single-request recovery are handled separately and do not consume this count; auth failures, quota exhaustion, and manual stops never auto-retry. Retries stop when you quit.")}</p>
+                      </div>
+                    </div>
+                    <Switch checked={automaticRetry.enabled} label={tr("启用自动重试", "Enable automatic retry")}
+                      onChange={enabled => onAutomaticRetryChange({ ...automaticRetry, enabled })} />
+                  </div>
+                  <div className="auto-retry-limit" data-enabled={automaticRetry.enabled}>
+                    <div className="auto-retry-limit-label">
+                      <span>{tr("最多重试次数", "Maximum retries")}</span>
+                      <small>{tr("不含首次运行", "Excludes the initial run")}</small>
+                    </div>
+                    <div className="auto-retry-counts" role="group" aria-label={tr("最多重试次数（不含首次）", "Maximum retries (excluding the initial run)")}>
+                      {Array.from({ length: AUTO_RETRY_MAX }, (_, index) => index + 1).map(attempts => (
+                        <button key={attempts} type="button" disabled={!automaticRetry.enabled} aria-pressed={automaticRetry.attempts === attempts}
+                          aria-label={tr("{count} 次", "{count} retries", { count: attempts })}
+                          onClick={() => onAutomaticRetryChange({ ...automaticRetry, attempts })}>
+                          {attempts}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </section>
 
@@ -3001,10 +3227,11 @@ function ApplicationSettingsModal({
                 <TutorialLink />
                 <AppUpdateControls />
                 <span className="application-preview-label">
-                  {tr("本地优先 · Preview", "Local-first · Preview")}
+                  {localEdition ? tr("本地版", "Local Edition") : tr("本地优先 · Preview", "Local-first · Preview")}
                 </span>
               </section>
             )}
+            </div>
           </main>
         </div>
       </section>
@@ -3014,9 +3241,43 @@ function ApplicationSettingsModal({
 
 function App() {
   const { language, tr } = useI18n();
-  const [tasks, setTasks] = useTaskStore(readSavedTasks);
+  useEffect(() => { void window.desktop?.desktopPet?.setLanguage?.(language)?.catch(() => undefined); }, [language]);
+  const [tasks, setTasks, taskStore] = useTaskStore(readStartupTasks);
+  const [creativePlugins, setCreativePlugins] = useState(() => {
+    try { return normalizeCreativePlugins(JSON.parse(localStorage.getItem(CREATIVE_PLUGINS_KEY))); }
+    catch { return normalizeCreativePlugins(null); }
+  });
+  const creativePluginsRef = useRef(creativePlugins);
+  const projectKnowledgeEnabled = isCreativePluginEnabled(creativePlugins, "understanding");
+  const [automaticRetry, setAutomaticRetry] = useState(() => {
+    try { return normalizeAutoRetry(JSON.parse(localStorage.getItem(AUTO_RETRY_KEY))); }
+    catch { return normalizeAutoRetry(null); }
+  });
+  const autoRetrySettings = useRef(automaticRetry);
+  const [pendingAutomaticRetries, setPendingAutomaticRetries] = useState({});
+  const automaticRetryQueue = useRef(null);
+  const launchAutomaticRetry = useRef(null);
+  if (!automaticRetryQueue.current) automaticRetryQueue.current = createAutoRetryQueue({
+    onChange(taskId, pending) {
+      setPendingAutomaticRetries(current => {
+        const next = { ...current };
+        if (pending) next[taskId] = pending;
+        else delete next[taskId];
+        return next;
+      });
+    },
+  });
+  useEffect(() => () => automaticRetryQueue.current.clear(), []);
+  const changeAutomaticRetry = value => {
+    const next = normalizeAutoRetry(value);
+    autoRetrySettings.current = next;
+    setAutomaticRetry(next);
+    automaticRetryQueue.current.clear();
+    try { localStorage.setItem(AUTO_RETRY_KEY, JSON.stringify(next)); } catch { /* session preference still applies */ }
+  };
   const [sessionUi] = useState(readSessionUi);
   const [clarificationFocus, setClarificationFocus] = useState(null);
+  const [desktopTaskRequest, setDesktopTaskRequest] = useState(null);
   const [activeTaskId, setActiveTaskId] = useState(
     () => chooseRestoredTaskId(tasks, sessionUi?.taskId),
   );
@@ -3036,12 +3297,47 @@ function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1",
   );
+  const [sidebarRendered, setSidebarRendered] = useState(() => !sidebarCollapsed);
+  useEffect(() => {
+    if (!sidebarCollapsed) {
+      setSidebarRendered(true);
+      return undefined;
+    }
+    const reduced = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) {
+      setSidebarRendered(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setSidebarRendered(false), 185);
+    return () => window.clearTimeout(timer);
+  }, [sidebarCollapsed]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [notice, setNotice] = useState("");
+  useEffect(() => {
+    const unsubscribe = window.desktop?.tasks?.onStorageNotice?.((payload) => {
+      if (payload?.kind !== "sqlite-rebuild-low-disk") return;
+      const beforeGb = ((Number(payload.beforeBytes) || 0) / (1024 ** 3)).toFixed(1);
+      const neededMb = Math.max(128, Math.ceil((Number(payload.requiredBytes) || 0) / (1024 ** 2)));
+      setNotice(
+        tr(
+          "运行日志库当前占用约 {size} GB，因磁盘剩余空间不足已暂缓压缩；腾出约 {need} MB 空间后重启即可自动释放。",
+          "The run journal currently uses ~{size} GB and skipped compaction due to low disk space; free ~{need} MB and restart to reclaim it automatically.",
+          { size: beforeGb, need: neededMb },
+        ),
+      );
+    });
+    return typeof unsubscribe === "function" ? unsubscribe : undefined;
+  }, [tr]);
+  const changeCreativePlugin = (id, enabled) => {
+    const next = normalizeCreativePlugins({ ...creativePluginsRef.current, [id]: enabled });
+    creativePluginsRef.current = next;
+    setCreativePlugins(next);
+    try { localStorage.setItem(CREATIVE_PLUGINS_KEY, JSON.stringify(next)); }
+    catch { setNotice(tr("插件设置未能保存，仅在本次运行中生效。", "Plugin settings could not be saved. They apply only for this session.")); }
+  };
   const [completionNotice, setCompletionNotice] = useState(null);
   const [providerRecords, setProviders] = useState([]);
-  const { account } = useAccount();
-  const providers = useMemo(() => providerRecords.map(provider => projectCloudProvider(provider, account)), [providerRecords, account]);
+  const providers = useEditionProviders(providerRecords);
   const [startAddingProvider, setStartAddingProvider] = useState(false);
   const [providersReady, setProvidersReady] = useState(false);
   const [resumeNewTaskAfterProvider, setResumeNewTaskAfterProvider] =
@@ -3071,15 +3367,54 @@ function App() {
   const dismissedUpdateKeyRef = useRef("");
   const runsRef = useRef(new Map());
   const tasksRef = useRef(tasks);
+  const taskCheckpoint = useRef(null);
 
   const activeTask = tasks.find((task) => task.id === activeTaskId) || null;
-  const projects = useMemo(() => buildWorkspaceProjects(tasks), [tasks]);
+  const projectCatalog = useRef([]);
+  const fields = ["id","title","workspaceName","workspacePath","projectId","knowledgeEnabled","knowledgeProjectId","createdAt"];
+  if (tasks.length !== projectCatalog.current.length || tasks.some((task,i) => fields.some(key => projectCatalog.current[i][key] !== task[key])))
+    projectCatalog.current = tasks.map(task => Object.fromEntries(fields.map(key => [key, task[key]])));
+  const projectTasks = projectCatalog.current;
+  const projects = useMemo(() => buildWorkspaceProjects(projectTasks), [projectTasks]);
+  const desktopPetContext = useRef(null);
+  const desktopPetDialogue = useRef(null);
+  desktopPetContext.current = (includeProjects, taskQuery, dialogueQuery) => {
+    if (dialogueQuery) {
+      if (!storageReady && window.desktop?.tasks) return { dialogue: { status: "history_not_ready" } };
+      desktopPetDialogue.current ||= createDesktopPetDialogueIndex();
+      return desktopPetDialogue.current.lookup(buildWorkspaceProjects(tasksRef.current), dialogueQuery, activeTaskId).then(dialogue => ({ dialogue }));
+    }
+    if (taskQuery === "recent" || taskQuery === "completed") {
+      return { recentTasks: recentPetTaskSummaries(tasksRef.current, taskQuery) };
+    }
+    if (includeProjects) return {
+      // Only the existing project index, never task messages, results, or drafts.
+      projects: projects.filter(project => project.path).slice(0, 300).map(project => ({
+        path: project.path, name: project.name,
+        aliases: project.tasks.slice(-16).map(task => task.title),
+        knowledgeIds: isCreativePluginEnabled(creativePlugins, "understanding")
+          ? [...new Set(project.tasks.filter(task => task.knowledgeEnabled && task.knowledgeProjectId).map(task => task.knowledgeProjectId))].slice(0, 8)
+          : [],
+      })),
+    };
+    return resolveDesktopPetModel(providers, activeTask);
+  };
+  useEffect(() => {
+    const api = window.desktop?.desktopPet;
+    return api?.onContextRequest?.(({ requestId, projects: includeProjects, taskQuery, dialogueQuery }) => {
+      void Promise.resolve()
+        .then(() => desktopPetContext.current(includeProjects === true, taskQuery, dialogueQuery))
+        .catch(() => null)
+        .then(value => api.contextResult(requestId, value))
+        .catch(() => undefined);
+    });
+  }, []);
   const activeRunId = activeTaskId
     ? activeRunIdsByTask[activeTaskId] || null
     : null;
   const runPaused = activeTaskId ? pausedTaskIds.has(activeTaskId) : false;
   const approval = activeTaskId
-    ? approvalsByTask[activeTaskId] || null
+    ? approvalsByTask[activeTaskId]?.[0] || null
     : null;
   const setTaskPaused = (taskId, paused) => {
     if (!taskId) return;
@@ -3090,11 +3425,14 @@ function App() {
       return next;
     });
   };
-  const setTaskApproval = (taskId, nextApproval) => {
+  const setTaskApproval = (taskId, nextApproval, resolvedId = '') => {
     if (!taskId) return;
     setApprovalsByTask((current) => {
       const next = { ...current };
-      if (nextApproval) next[taskId] = nextApproval;
+      const pending = current[taskId] || [];
+      const queue = nextApproval ? [...pending.filter(item => item.id !== nextApproval.id), nextApproval]
+        : resolvedId ? pending.filter(item => item.id !== resolvedId) : [];
+      if (queue.length) next[taskId] = queue;
       else delete next[taskId];
       return next;
     });
@@ -3176,9 +3514,9 @@ function App() {
 
 
   useEffect(() => {
-    // localStorage is only a startup cache. Serializing the entire task history
-    // synchronously for every streamed token can block the renderer. Keep the
-    // cache reasonably fresh without putting it on the hot response.delta path.
+    // The desktop bridge refreshes its bounded preview after durable commits.
+    // This legacy cache is only used by the browser / older bridges.
+    if (window.desktop?.tasks?.patch) return undefined;
     const timeout = window.setTimeout(() => {
       cacheTasksLocally(tasks);
     }, 750);
@@ -3206,6 +3544,16 @@ function App() {
 
   useEffect(() => {
     let active = true;
+    let previewTimer;
+    const queueDesktopPreview = (snapshot) => {
+      if (!active) return;
+      window.clearTimeout(previewTimer);
+      previewTimer = window.setTimeout(() => {
+        try {
+          localStorage.setItem(DESKTOP_TASK_PREVIEW_KEY, serializeDesktopTaskPreview(snapshot));
+        } catch { /* Desktop history remains authoritative. */ }
+      }, 10_000);
+    };
     const hydrateTasks = async () => {
       let historyLoaded = false;
       if (!window.desktop?.tasks) {
@@ -3213,41 +3561,49 @@ function App() {
         return;
       }
       try {
-        const storedTasks = await window.desktop.tasks.load();
-        const historyDiagnostics = await window.desktop.tasks.diagnostics?.() || [];
-        historyLoaded = !historyDiagnostics.some((item) => item.code === "TASK_INDEX_CORRUPT");
+        const desktopTasks = window.desktop.tasks;
+        const [storedTasks, recoverableRuns = []] = await Promise.all([
+          desktopTasks.load(), window.desktop.harness?.recoverableRuns?.(),
+        ]);
+        const historyDiagnostics = await desktopTasks.diagnostics?.() || [];
         if (!active) return;
-        // The desktop JSON store is the durable authority once it exists.
-        // Only a missing desktop file (null) may migrate the legacy startup
-        // cache. An intentional durable [] must never resurrect stale cached
-        // tasks.
-        let hydratedTasks =
-          storedTasks === null ? tasksRef.current : storedTasks;
-        if (storedTasks === null && tasksRef.current.length > 0) {
-          await window.desktop.tasks.save(tasksRef.current);
+        const writable = !historyDiagnostics.some((item) => item.code === "TASK_INDEX_CORRUPT");
+        if (!writable) {
+          setNotice(tr("部分历史需要恢复，原始文件已保留；请勿用缓存覆盖。", "Some history needs recovery. Original files were preserved; do not replace them with cached data."));
+          return;
         }
-        const recoverableRuns =
-          (await window.desktop.harness?.recoverableRuns?.()) || [];
-        hydratedTasks = normalizeTaskProjects(mergeRecoverableRuns(
+        // A missing disk store can import a legacy browser cache once.
+        // Never import a desktop preview or replace an intentional empty store.
+        const importedTasks = storedTasks === null && historyDiagnostics.length === 0 &&
+          localStorage.getItem(DESKTOP_TASK_PREVIEW_KEY) === null ? readSavedTasks() : [];
+        let hydratedTasks = storedTasks ?? importedTasks;
+        if (!desktopTasks.patch && importedTasks.length) await desktopTasks.save(importedTasks);
+        const recoverySummary = mergeRecoverableRunsWithSummary(
           hydratedTasks || [],
           recoverableRuns,
           tr,
-        ));
+        );
+        hydratedTasks = normalizeTaskProjects(recoverySummary.tasks);
         if (!active) return;
+        if (desktopTasks.patch) {
+          taskCheckpoint.current = createTaskCheckpointWriter({
+            baseline: storedTasks ?? [],
+            save: (patch) => desktopTasks.patch(patch),
+            onCommitted: historyDiagnostics.length ? undefined : queueDesktopPreview,
+            onResult: (result) => reportTaskSaveResult(result),
+            onError: (error) => reportTaskSaveError(error),
+          });
+          if (storedTasks !== null && !historyDiagnostics.length) queueDesktopPreview(storedTasks);
+        }
+        historyLoaded = true;
         setTasks(hydratedTasks);
         setActiveTaskId(
           chooseRestoredTaskId(hydratedTasks, sessionUi?.taskId),
         );
         if (historyDiagnostics.length) {
           setNotice(tr("部分历史需要恢复，原始文件已保留；请勿用缓存覆盖。", "Some history needs recovery. Original files were preserved; do not replace them with cached data."));
-        } else if (recoverableRuns.length) {
-          setNotice(
-            tr(
-              "已恢复 {count} 个中断任务的检查点",
-              "Recovered checkpoints for {count} interrupted task(s)",
-              { count: recoverableRuns.length },
-            ),
-          );
+        } else if (recoverySummary.mergedTaskCount > 0) {
+          setNotice(formatRecoverableNotice(recoverySummary, tr));
         }
       } catch {
         if (active) setNotice(tr("任务历史加载失败，缓存仅供查看；已暂停自动保存以保护原件。", "History failed to load. Cache is view-only; automatic saving is paused to preserve the originals."));
@@ -3256,8 +3612,21 @@ function App() {
       }
     };
     void hydrateTasks();
+    const handleBeforeUnload = () => { void taskCheckpoint.current?.flush?.(); };
+    const unsubscribeFlushRequest = window.desktop?.tasks?.onFlushRequest?.(
+      () => taskCheckpoint.current?.flush?.(),
+    );
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("pagehide", handleBeforeUnload);
     return () => {
       active = false;
+      unsubscribeFlushRequest?.();
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("pagehide", handleBeforeUnload);
+      const writer = taskCheckpoint.current;
+      taskCheckpoint.current = null;
+      void writer?.close?.();
+      window.clearTimeout(previewTimer);
     };
   }, []);
 
@@ -3265,38 +3634,37 @@ function App() {
     if (activeTaskId) writeSessionUi({ taskId: activeTaskId });
   }, [activeTaskId]);
 
+  function reportTaskSaveResult(result) {
+    if (result?.ok !== false) return;
+    const failed = result.failed || [];
+    const oversized = failed.filter(item => item.code === "TASK_JSON_TOO_LARGE");
+    if (oversized.length && oversized.length === failed.length) {
+      setNotice(tr(
+        "有 {count} 个任务超过 200 MB，本次未保存这些任务，原有记录仍保留。",
+        "{count} task(s) exceeded 200 MB and were not saved. Existing records were preserved.",
+        { count: oversized.length },
+      ));
+    } else if (failed.length) {
+      reportTaskSaveError();
+    }
+  }
+
+  function reportTaskSaveError(error) {
+    if (/TASK_STORE_(?:REVISION_CONFLICT|RECOVERY_REQUIRED)/.test(String(error?.message || error))) {
+      setNotice(tr("任务历史已变化或需要恢复。为保护原件，已暂停自动保存，请重新打开应用后核对。", "Task history changed or needs recovery. Autosave was paused to protect the originals. Reopen the app and check your history."));
+      return;
+    }
+    setNotice(tr("任务检查点保存失败", "Failed to save the task checkpoint"));
+  }
+
   useEffect(() => {
     if (!storageReady || !window.desktop?.tasks) return undefined;
+    if (taskCheckpoint.current) {
+      taskCheckpoint.current.update(tasks);
+      return undefined;
+    }
     const timeout = window.setTimeout(() => {
-      void window.desktop.tasks
-        .save(tasks)
-        .then((result) => {
-          const failed = Array.isArray(result?.failed) ? result.failed : [];
-          if (result === true || result?.ok !== false) return;
-          const oversized = failed.filter(
-            (item) => item.code === "TASK_JSON_TOO_LARGE",
-          );
-          if (oversized.length) {
-            setNotice(
-              tr(
-                "有 {count} 个任务超过 200 MB，已跳过这些任务，其余已保存",
-                "{count} task(s) exceeded 200 MB and were skipped; other tasks were saved",
-                { count: oversized.length },
-              ),
-            );
-            return;
-          }
-          if (failed.length) {
-            setNotice(
-              tr("任务检查点保存失败", "Failed to save the task checkpoint"),
-            );
-          }
-        })
-        .catch(() => {
-          setNotice(
-            tr("任务检查点保存失败", "Failed to save the task checkpoint"),
-          );
-        });
+      void window.desktop.tasks.save(tasks).then(reportTaskSaveResult).catch(reportTaskSaveError);
     }, 350);
     return () => window.clearTimeout(timeout);
   }, [storageReady, tasks]);
@@ -3312,19 +3680,22 @@ function App() {
 
   useEffect(() => {
     if (!providersReady || !providers.length) return;
-    setTasks((current) =>
-      current.map((task) => {
+    setTasks((current) => {
+      let changed = false;
+      const next = current.map((task) => {
         const selection = getModel(
           providers,
           task.providerId,
           task.modelId,
         );
+        if (!selection.providerId && !selection.id) return task;
         if (
-          task.providerId === selection.providerId &&
-          task.modelId === selection.id
+          (task.providerId || "") === (selection.providerId || "") &&
+          (task.modelId || "") === (selection.id || "")
         ) {
           return task;
         }
+        changed = true;
         return {
           ...task,
           providerId: selection.providerId,
@@ -3333,8 +3704,9 @@ function App() {
             ? task.thinking
             : false,
         };
-      }),
-    );
+      });
+      return changed ? next : current;
+    });
   }, [providersReady, providers]);
 
   useHarnessEvents({
@@ -3359,17 +3731,27 @@ function App() {
   });
 
   useEffect(() => {
-    if (!window.desktop?.notifications?.onTaskRequested) {
-      return undefined;
-    }
-    return window.desktop.notifications.onTaskRequested(({ taskId, clarificationId }) => {
-      if (!tasksRef.current.some((task) => task.id === taskId)) return;
-      setActiveTaskId(taskId);
-      if (clarificationId) setClarificationFocus({ taskId, questionId: clarificationId, at: Date.now() });
-      writeSessionUi({ welcomeDismissed: true, taskId });
-      setWelcomeOpen(false);
-    });
+    return window.desktop?.notifications?.onTaskRequested?.(setDesktopTaskRequest);
   }, []);
+
+  useEffect(() => {
+    if (!desktopTaskRequest) return;
+    const { taskId, clarificationId, approvalId, assistantId, source } = desktopTaskRequest;
+    const taskExists = tasksRef.current.some(task => task.id === taskId);
+    if (!taskExists && !storageReady) return; // A reminder may arrive during task history hydration.
+    setDesktopTaskRequest(null);
+    if (!taskExists) return;
+    setActiveTaskId(taskId);
+    if (clarificationId || source === "desktop-pet") {
+      setClarificationFocus({ taskId, questionId: clarificationId, approvalId, assistantId, at: Date.now() });
+    }
+    if (source === "desktop-pet") {
+      setApplicationSettingsOpen(false);
+      setExternalControlOpen(false);
+    }
+    writeSessionUi({ welcomeDismissed: true, taskId });
+    setWelcomeOpen(false);
+  }, [desktopTaskRequest, storageReady]);
 
   useEffect(() => {
     if (!notice) return undefined;
@@ -3426,6 +3808,9 @@ function App() {
   }, [activeTask?.projectId, providers, providersReady, tr]);
 
   const updateActiveTask = (patch) => {
+    if (activeRunId && patch.providerId && patch.modelId && taskModelChanged(runsRef.current.get(activeRunId), patch)) {
+      setNotice(tr("模型已选择。暂停后点继续，可用这个模型接着做。", "Model selected. Pause and resume to continue this turn with it."));
+    }
     const normalizedPatch =
       Object.prototype.hasOwnProperty.call(patch, "workspacePath")
         ? {
@@ -3477,6 +3862,7 @@ function App() {
   };
 
   const deleteTask = (taskId) => {
+    if (!storageReady && window.desktop?.tasks?.patch) return false;
     if (runningTaskIds.has(taskId)) {
       setNotice(
         tr(
@@ -3489,11 +3875,13 @@ function App() {
     const currentTasks = tasksRef.current;
     const taskIndex = currentTasks.findIndex((task) => task.id === taskId);
     if (taskIndex < 0) return false;
+    automaticRetryQueue.current.cancel(taskId);
     const remainingTasks = currentTasks.filter((task) => task.id !== taskId);
     const nextActiveTask =
       remainingTasks[Math.min(taskIndex, remainingTasks.length - 1)] ||
       remainingTasks[0] ||
       null;
+    taskCheckpoint.current?.remove(taskId);
     setTasks(remainingTasks);
     setActiveTaskId((current) =>
       current === taskId ? nextActiveTask?.id || null : current,
@@ -3503,6 +3891,16 @@ function App() {
     return true;
   };
 
+  const sendRef = useRef(null);
+  const dispatchQueued = (taskId, queueRunId) => {
+    const next = nextQueuedMessage(taskStore.getSnapshot().find(t => t.id === taskId)?.messages, queueRunId);
+    if (!next || hasRendererTaskRun(runsRef.current, taskId)) return false;
+    queueMicrotask(() => {
+      if (!hasRendererTaskRun(runsRef.current, taskId))
+        sendRef.current?.("", [], { force: true, taskId, userMessageId: next.id, queueRunId });
+    });
+    return true;
+  };
   const sendMessage = (content, attachments = [], request = {}) => {
     if (typeof window.desktop?.harness?.run !== "function") {
       setNotice(tr("请在 Electron 桌面端运行 Harness", "Run the Harness in the Electron desktop app"));
@@ -3513,26 +3911,29 @@ function App() {
       setNotice(tr("请先添加一个模型 Provider", "Add a model provider first"));
       return false;
     }
-    const targetTask = request.taskId
-      ? tasksRef.current.find((task) => task.id === request.taskId)
-      : activeTask;
+    const targetTask = taskStore.getSnapshot().find(task => task.id === (request.taskId || activeTask?.id));
     if (!targetTask) return false;
+    if (request.force && [...runsRef.current.values()].some(run => run.taskId === targetTask.id && run.modelHandoff)) return false;
+    if (!request.automaticRetryAttempt) automaticRetryQueue.current.cancel(targetTask.id);
     const targetRunEntry = [...runsRef.current.entries()].find(
       ([, run]) => run.taskId === targetTask.id,
     );
     const targetRunId = targetRunEntry?.[0] || null;
 
     if (targetRunId && !request.force) {
+      const steeringOwner = targetRunEntry[1];
       const createdAt = new Date().toISOString();
       if (
         window.desktop.harness.steer
       ) {
         const steeringMessage = {
           id: crypto.randomUUID(),
+          appVersion,
           role: "user",
           content,
           attachments,
           steeringStatus: "pending",
+          steeringRunId: targetRunId,
           createdAt,
         };
         setTasks((current) =>
@@ -3555,18 +3956,19 @@ function App() {
             throw new Error("The active run no longer accepts steering.");
           })
           .catch(() => {
+            // A late reply cannot re-queue a message after completion or handoff.
+            if (runsRef.current.get(targetRunId) !== steeringOwner || steeringOwner.autoRetryCancelled || steeringOwner.modelHandoff) return;
             setTasks((current) =>
               current.map((task) =>
                 task.id === targetTask.id
                   ? {
                       ...task,
                       messages: task.messages.map((message) =>
-                        message.id === steeringMessage.id
+                        message.id === steeringMessage.id && message.steeringRunId === targetRunId && message.steeringStatus === "pending" && !message.queued
                           ? {
                               ...message,
                               steeringStatus: "failed",
-                              queued: true,
-                              queuedAt: new Date().toISOString(),
+                              queued: true, queuedAt: new Date().toISOString(),
                             }
                           : message,
                       ),
@@ -3591,6 +3993,8 @@ function App() {
       }
       const queuedMessage = {
         id: crypto.randomUUID(),
+        steeringRunId: targetRunId,
+        appVersion,
         role: "user",
         content,
         attachments,
@@ -3621,6 +4025,7 @@ function App() {
     if (!selectedModel.id || selectedModel.disabled) {
       setNotice(selectedModel.disabledReasonZh || selectedModel.disabledReasonEn
         ? `${tr(selectedModel.disabledReasonZh || "模型暂不可用", selectedModel.disabledReasonEn || "Model unavailable")}${tr("。输入内容已保留。", ". Your draft is kept.")}`
+        : localEdition ? tr("请先在「模型与 API」中添加服务。输入内容已保留。", "Add a provider in Models & APIs first. Your draft is kept.")
         : tr("请先登录 Aporia Cloud，或在模型选择中添加自己的 API。输入内容已保留。", "Sign in to Aporia Cloud or add your own API in the model picker. Your draft is kept."));
       return false;
     }
@@ -3637,11 +4042,9 @@ function App() {
         )
       : null;
     const queuedSource = request.userMessageId
-      ? targetTask.messages.find(
-          (message) =>
-            message.id === request.userMessageId && message.queued,
-        )
+      ? nextQueuedMessage(targetTask.messages, request.queueRunId)
       : null;
+    if (request.userMessageId && queuedSource?.id !== request.userMessageId) return false;
     const userMessage = retrySource
       ? {
           ...retrySource,
@@ -3653,6 +4056,7 @@ function App() {
       ? {
           ...queuedSource,
           queued: false,
+          steeringRunId: null,
           steeringStatus: null,
           startedAt: new Date().toISOString(),
         }
@@ -3661,10 +4065,12 @@ function App() {
           role: "user",
           content,
           attachments,
+          appVersion,
           createdAt: new Date().toISOString(),
         };
     const assistantMessage = {
       id: assistantId,
+      appVersion,
       runId,
       role: "assistant",
       status: "running",
@@ -3692,7 +4098,7 @@ function App() {
         task.id === targetTask.id
           ? {
               ...task,
-              messages: retryAssistantId
+              messages: adoptPendingSteering(retryAssistantId
                 ? retrySource
                   ? replaceAssistantForRetry(
                       task,
@@ -3707,19 +4113,16 @@ function App() {
                       assistantMessage,
                     ]
                 : queuedSource
-                ? [
-                    ...task.messages.map((message) =>
-                      message.id === userMessage.id
-                        ? userMessage
-                        : message,
-                    ),
-                    assistantMessage,
-                  ]
+                ? task.messages.flatMap((message) =>
+                    message.id === userMessage.id
+                      ? [userMessage, assistantMessage]
+                      : [message],
+                  )
                 : [
                     ...task.messages,
                     userMessage,
                     assistantMessage,
-                  ],
+                  ], runId, { recoveryRunId, queueRunId: request.queueRunId }),
             }
           : task,
       ),
@@ -3728,8 +4131,10 @@ function App() {
       taskId: targetTask.id,
       workspacePath: targetTask.workspacePath,
       assistantId,
+      providerId: selectedModel.providerId,
+      modelId: selectedModel.id,
       routeCounter: 0,
-      approvalMode: taskApprovalMode(targetTask.approvalMode),
+      approvalMode: taskApprovalMode(targetTask),
     });
     setRunningTaskIds((current) => new Set(current).add(targetTask.id));
     setActiveRunIdsByTask((current) => ({
@@ -3743,17 +4148,21 @@ function App() {
       detail: tr("正在加载项目指令与任务上下文", "Loading project instructions and task context"),
     });
 
+    let terminalResult;
     void Promise.resolve()
       .then(() => window.desktop.harness.run({
         runId,
         recoveryRunId: recoveryRunId || undefined,
+        retryMode: request.retryMode,
+        ...(request.automaticRetryAttempt ? { automaticRetry: true, automaticRetryAttempt: request.automaticRetryAttempt, automaticRetryLimit: autoRetrySettings.current.attempts } : {}),
         retry: Boolean(retryAssistantId || recoveryRunId),
         taskId: targetTask.id,
+        taskTitle: targetTask.title,
         assistantId,
         sourceUserId: userMessage.id,
         prompt: userMessage.content,
         workspacePath: targetTask.workspacePath,
-        knowledgeEnabled: targetTask.knowledgeEnabled === true,
+        knowledgeEnabled: isCreativePluginEnabled(creativePluginsRef.current, "understanding") && targetTask.knowledgeEnabled === true,
         knowledgeProjectId: targetTask.knowledgeProjectId || "",
         providerId: selectedModel.providerId,
         modelId: selectedModel.id,
@@ -3763,22 +4172,16 @@ function App() {
         taskContract: targetTask.taskContract,
         loopPolicy: targetTask.loopPolicy,
         executionMode: taskExecutionMode(targetTask.executionMode),
-        approvalMode: taskApprovalMode(targetTask.approvalMode),
+        approvalMode: taskApprovalMode(targetTask),
         builderLimit: normalizeBuilderCount(targetTask.builderLimit, null),
         professionalRoles: targetTask.professionalRoles,
         language,
-        messages: [
-          ...targetTask.messages.filter(
-            (message) =>
-              !message.queued &&
-              !message.supersededByRetryId &&
-              message.id !== userMessage.id &&
-              message.id !== retryAssistantId,
-          ),
-          userMessage,
-        ],
+        messages: projectMessagesForHarnessIpc(messagesForTurn(
+          targetTask.messages, userMessage, retryAssistantId, recoveryRunId,
+        )),
       }))
       .then((result) => {
+        terminalResult = result;
         setTasks((current) =>
           current.map((task) =>
             task.id === targetTask.id
@@ -3795,6 +4198,7 @@ function App() {
                           status: result.status || "completed",
                           error: Boolean(result.error),
                           replyDelivered: result.replyDelivered,
+                          replySource: result.replySource || null,
                           runIssues: result.runIssues || [],
                            content: result.content,
                           deliveryDetails: result.deliveryDetails || null,
@@ -3810,6 +4214,8 @@ function App() {
                              result,
                            ),
                           usage: result.usage || null,
+                          cumulativeUsage: result.cumulativeUsage || null,
+                          usageHistoryComplete: result.usageHistoryComplete,
                           subagents: result.subagents || message.subagents || [],
                           instructionFiles:
                             result.instructionFiles || [],
@@ -3885,6 +4291,9 @@ function App() {
                           ...message,
                           status: "failed",
                           error: true,
+                          // IPC may reject before the replacement journal exists.
+                          // The durable parent follows resumedByRunId if admission did finish.
+                          ...(recoveryRunId ? { retryCheckpointId: recoveryRunId } : (!runsRef.current.get(runId)?.journaled ? { preJournalFailure: true } : {})),
                           content: cleanMessage,
                           route: (() => {
                             const route = closeRunningRouteEntries(
@@ -3918,6 +4327,8 @@ function App() {
         if (!delivered) setNotice(tr("Harness 运行失败", "Harness run failed"));
       })
       .finally(() => {
+        const endedRun = runsRef.current.get(runId);
+        const autoRetryCancelled = endedRun?.autoRetryCancelled;
         runsRef.current.delete(runId);
         const replacementRunActive = hasRendererTaskRun(
           runsRef.current,
@@ -3938,47 +4349,35 @@ function App() {
         });
         if (!replacementRunActive) setTaskPaused(targetTask.id, false);
         setApprovalsByTask((current) => {
-          if (current[targetTask.id]?.runId !== runId) return current;
+          const pending = current[targetTask.id];
+          if (!pending?.some(item => item.runId === runId)) return current;
           const next = { ...current };
-          delete next[targetTask.id];
+          const queue = pending.filter(item => item.runId !== runId);
+          if (queue.length) next[targetTask.id] = queue;
+          else delete next[targetTask.id];
           return next;
         });
-        if (replacementRunActive) return;
-        const nextQueued = tasksRef.current
-          .filter((task) => task.id === targetTask.id)
-          .flatMap((task) =>
-            task.messages
-              .filter(
-                (message) =>
-                  message.role === "user" &&
-                  message.queued &&
-                  message.id !== userMessage.id,
-              )
-              .map((message) => ({ taskId: task.id, message })),
-          )
-          .sort((left, right) =>
-            String(left.message.queuedAt || left.message.createdAt).localeCompare(
-              String(right.message.queuedAt || right.message.createdAt),
-            ),
-          )[0];
-        if (nextQueued) {
-          setRunStatus({
-            title: tr("正在继续排队的追问", "Starting the queued follow-up"),
-            detail: tr(
-              "上一轮已结束，正在载入下一条问题",
-              "The previous run finished; loading the next question",
-            ),
-          });
-          window.setTimeout(() => {
-            sendMessage("", [], {
-              force: true,
-              taskId: nextQueued.taskId,
-              userMessageId: nextQueued.message.id,
-            });
-          }, 40);
-        } else {
-          setRunStatus(null);
+        if (replacementRunActive || endedRun?.modelHandoff) return;
+        const currentTasks = taskStore.getSnapshot();
+        const previousAttempts = request.automaticRetryAttempt || 0;
+        const settings = autoRetrySettings.current;
+        const delay = autoRetryCancelled ? null : autoRetryDelay(settings, terminalResult, previousAttempts);
+        const retryEntry = {
+          taskId: targetTask.id, assistantId, runId, sourceUserId: userMessage.id,
+          workspacePath: targetTask.workspacePath, providerId: targetTask.providerId, modelId: targetTask.modelId,
+          resolvedProviderId: selectedModel.providerId, resolvedModelId: selectedModel.id,
+          attempt: previousAttempts + 1, limit: settings.attempts,
+        };
+        if (delay !== null && window.desktop?.harness?.activeRuns &&
+            canResumeAutomatically(currentTasks.find(task => task.id === targetTask.id), retryEntry)) {
+          automaticRetryQueue.current.enqueue(retryEntry, delay, entry => launchAutomaticRetry.current?.(entry));
+          return;
         }
+        // Only an uninterrupted completion may drain this run's own follow-ups.
+        const queue = terminalResult?.status === 'completed' && !autoRetryCancelled;
+        setTasks(current => queueUnconsumedGuidance(current, targetTask.id, runId, { queue }));
+        if (!queue || !dispatchQueued(targetTask.id, runId)) setRunStatus(null);
+        void taskCheckpoint.current?.flush?.();
       });
 
     return true;
@@ -3986,7 +4385,10 @@ function App() {
 
 
   const stopActiveRun = async () => {
+    if (activeTaskId) automaticRetryQueue.current.cancel(activeTaskId);
     if (!activeRunId || !window.desktop?.harness?.interrupt) return false;
+    const record = runsRef.current.get(activeRunId);
+    if (record) record.autoRetryCancelled = true;
     setRunStatus({
       title: tr("正在停止任务", "Stopping task"),
       detail: tr("等待当前操作安全退出", "Waiting for the current operation to exit safely"),
@@ -4023,6 +4425,22 @@ function App() {
 
   const resumeActiveRun = async () => {
     if (!activeRunId || !window.desktop?.harness?.resume) return false;
+    const run = runsRef.current.get(activeRunId);
+    if (run?.modelHandoff) return false;
+    const task = taskStore.getSnapshot().find(item => item.id === run?.taskId);
+    if (task && taskModelChanged(run, task)) {
+      const model = getModel(providers, task.providerId, task.modelId);
+      if (model.disabled || model.providerId !== task.providerId || model.id !== task.modelId) {
+        setNotice(tr("所选模型不可用，任务仍保持暂停。", "The selected model is unavailable. The task stays paused."));
+        return false;
+      }
+      const message = task.messages.find(item => item.id === run.assistantId);
+      if (!message) return false;
+      const handoff = { runId: activeRunId, providerId: model.providerId, modelId: model.id };
+      run.modelHandoff = true;
+      try { return await retryMessage(message, null, handoff); }
+      finally { run.modelHandoff = false; }
+    }
     try {
       const accepted = await window.desktop.harness.resume(activeRunId);
       if (!accepted) throw new Error("Run is no longer active.");
@@ -4048,14 +4466,7 @@ function App() {
         setNotice(tr("审批请求已经失效", "The approval request has expired"));
         return;
       }
-      setApprovalsByTask((current) => {
-        if (current[currentApproval.taskId]?.id !== currentApproval.id) {
-          return current;
-        }
-        const next = { ...current };
-        delete next[currentApproval.taskId];
-        return next;
-      });
+      setTaskApproval(currentApproval.taskId, null, currentApproval.id);
       setRunStatus({
         title: approved ? tr("操作已批准", "Action approved") : tr("操作已拒绝", "Action denied"),
         detail: approved
@@ -4069,12 +4480,40 @@ function App() {
     }
   };
 
-  const retryMessage = async (assistantMessage) => {
-    const task = tasksRef.current.find((candidate) =>
+  const retryMessage = async (assistantMessage, automaticEntry = null, modelHandoff = null) => {
+    const task = taskStore.getSnapshot().find((candidate) =>
       candidate.messages.some(
         (message) => message.id === assistantMessage.id,
       ),
     );
+    const stoppedNoticeResume = !automaticEntry && !modelHandoff && isStoppedRunNotice(assistantMessage);
+    const canResumeStoppedNotice = () => currentStoppedRun(taskStore.getSnapshot().find(item => item.id === task?.id)?.messages)?.id === assistantMessage.id;
+    const explainStoppedResumeUnavailable = () => setNotice(tr(
+      '这条停止记录已不是当前轮次，无法从旧检查点恢复。执行记录仍保留。',
+      'This stopped run is no longer the current turn and cannot resume from its old checkpoint. Its execution record is retained.',
+    ));
+    if (stoppedNoticeResume && !canResumeStoppedNotice()) {
+      explainStoppedResumeUnavailable();
+      return false;
+    }
+    const canStartAutomatically = () => {
+      const currentTask = taskStore.getSnapshot().find(item => item.id === automaticEntry.taskId);
+      if (!automaticRetryQueue.current.isPending(automaticEntry) ||
+          !autoRetrySettings.current.enabled || automaticEntry.attempt > autoRetrySettings.current.attempts ||
+          hasRendererTaskRun(runsRef.current, automaticEntry.taskId) ||
+          !canResumeAutomatically(currentTask, automaticEntry)) return false;
+      const model = getModel(providers, currentTask.providerId, currentTask.modelId);
+      return !model.disabled && model.providerId === automaticEntry.resolvedProviderId && model.id === automaticEntry.resolvedModelId;
+    };
+    const canSwitchModels = () => {
+      const current = taskStore.getSnapshot().find(item => item.id === task?.id);
+      return !runsRef.current.get(modelHandoff.runId)?.autoRetryCancelled &&
+        current?.providerId === modelHandoff.providerId && current?.modelId === modelHandoff.modelId &&
+        current.workspacePath === task.workspacePath && current.messages.some(item => item.id === assistantMessage.id &&
+          !item.supersededByRetryId && !item.anchorRestoredAt && !item.replyDelivered && item.status !== 'completed');
+    };
+    if (automaticEntry && !canStartAutomatically()) return false;
+    if (task && !automaticEntry) automaticRetryQueue.current.cancel(task.id);
     const sourceMessage = task?.messages.find(
       (message) => message.id === assistantMessage.sourceUserId,
     );
@@ -4092,24 +4531,22 @@ function App() {
     const hasRecordedRun = [...runsRef.current.values()].some(
       (run) => run.taskId === task.id,
     );
-    const retryRequest = {
-      taskId: task.id,
-      retryAssistantId: assistantMessage.id,
-      retrySourceUserId: sourceMessage?.id || assistantMessage.sourceUserId,
-      recoveryRunId: assistantMessage.recoverable?.runId || "",
-      force: true,
-    };
+    let retryRequest;
+    try { retryRequest = taskContinuationRequest(task, assistantMessage); }
+    catch (error) { setNotice(error.message); return false; }
+    retryRequest.retrySourceUserId = sourceMessage?.id || assistantMessage.sourceUserId;
+    if (automaticEntry) retryRequest.automaticRetryAttempt = automaticEntry.attempt;
     const retryAttachments =
       sourceMessage?.attachments ||
       assistantMessage.inputAttachments ||
       [];
-    setNotice(
+    if (!automaticEntry) setNotice(
       hasRecordedRun
         ? tr(
-            "正在清理残留任务并准备重试…",
-            "Clearing the stale run before retrying…",
+            "正在核对后台状态并准备继续…",
+            "Checking the backend before continuing…",
           )
-        : tr("正在准备重试本轮…", "Preparing to retry this turn…"),
+        : tr("正在恢复执行记录，从已完成处继续…", "Restoring execution records to continue saved work…"),
     );
 
     const retryResult = await executeTaskRetry({
@@ -4122,9 +4559,11 @@ function App() {
         ? () => window.desktop.harness.activeRuns()
         : undefined,
       interruptRun: window.desktop?.harness?.interrupt
-        ? (runId) => window.desktop.harness.interrupt(runId)
+        ? (runId) => window.desktop.harness.interrupt(runId, modelHandoff && { providerId: modelHandoff.providerId, modelId: modelHandoff.modelId })
         : undefined,
-      interruptActive: Boolean(assistantMessage.recoverable),
+      interruptActive: Boolean(modelHandoff),
+      expectedRunId: modelHandoff?.runId,
+      canProceed: modelHandoff ? canSwitchModels : automaticEntry ? canStartAutomatically : stoppedNoticeResume ? canResumeStoppedNotice : undefined,
       onReady: () => {
         // Electron has confirmed that this task is idle. Clear renderer-only
         // flags before creating the replacement run.
@@ -4151,6 +4590,7 @@ function App() {
             task?.modelId,
           ).supportsImages
         ) {
+          if (automaticEntry) return false;
           setNotice(tr("当前模型不支持识图，已移除图片并按文字内容重试", "This model cannot read images. Images were removed before retrying the text."));
           return sendMessage(
             retryContent,
@@ -4165,8 +4605,20 @@ function App() {
     });
 
     if (retryResult.started) {
-      setNotice(tr("已重新启动本轮任务", "This turn has been restarted"));
+      setNotice(automaticEntry
+        ? tr("自动续跑（{attempt}/{limit}）：从上次检查点继续", "Auto-retry ({attempt}/{limit}): resuming from the last checkpoint", automaticEntry)
+        : modelHandoff ? tr("已切换到所选模型，从检查点继续", "Switched to the selected model; continuing from the checkpoint")
+          : tr("已接续本轮任务，将核对现有文件并完成剩余工作", "Continuing this turn: checking existing files and finishing the remaining work"));
       return true;
+    }
+    if (automaticEntry) return false; // The existing failure and manual retry remain available.
+    if (modelHandoff && ['model-switch-not-paused', 'cancelled'].includes(retryResult.reason)) {
+      setNotice(tr("暂未切换模型。请确认任务已暂停、当前请求已接收完成，并先处理等待中的问题或审批。", "Model not switched. Check that the task is paused, the in-flight request has finished, and any pending questions or approvals are resolved."));
+      return false;
+    }
+    if (stoppedNoticeResume && retryResult.reason === 'cancelled') {
+      explainStoppedResumeUnavailable();
+      return false;
     }
     if (retryResult.reason === "main-status-unavailable") {
       setNotice(tr("暂时无法确认后台任务状态，未中断任何任务。请稍后重试。", "Could not confirm the backend run status. No runs were interrupted; please try again shortly."));
@@ -4211,6 +4663,15 @@ function App() {
     return false;
   };
 
+  useLayoutEffect(() => {
+    sendRef.current = sendMessage;
+    launchAutomaticRetry.current = (entry) => {
+      const message = taskStore.getSnapshot().find(task => task.id === entry.taskId)
+        ?.messages.find(message => message.id === entry.assistantId);
+      return message ? retryMessage(message, entry) : false;
+    };
+  });
+
   const revertMessageChanges = async (messageId, paths) => {
     if (!window.desktop?.workspace?.revert) {
       setNotice(tr("桌面文件恢复能力不可用", "Desktop file recovery is unavailable"));
@@ -4226,6 +4687,7 @@ function App() {
       setNotice(tr("没有可恢复的文件检查点", "No restorable file checkpoint was found"));
       return [];
     }
+    automaticRetryQueue.current.cancel(task.id);
     const pathSet = new Set(paths);
     const selectedChanges = message.changes.filter(
       (change) => pathSet.has(change.path) && !change.reverted,
@@ -4288,6 +4750,7 @@ function App() {
     anchorMessageId,
     restoreMode = "history",
   ) => {
+    automaticRetryQueue.current.cancel(taskId);
     if (!window.desktop?.workspace?.restoreAnchor) {
       setNotice(
         tr(
@@ -4367,15 +4830,21 @@ function App() {
       }
 
       const restoredIds = new Set(result.restoredCheckpoints || []);
+      for (const item of targets) {
+        const id = item.recoverable?.runId || item.runId;
+        if (restoredIds.has(item.id) && id) void window.desktop.harness?.acknowledgeRecovery?.(id)?.catch(() => {});
+      }
       const restoredAt =
         result.restoredAt || new Date().toISOString();
       const restoreNotice = {
+        appVersion,
         ...buildAnchorRestoreNotice({
           id: crypto.randomUUID(),
           restoredAt,
           mode: restoreMode,
           restoredFiles: result.restoredFiles || 0,
           restoredCheckpoints: result.restoredCheckpoints || [],
+          restoredChanges: result.restoredChanges,
           language,
         }),
       };
@@ -4439,7 +4908,7 @@ function App() {
   const confirmMessageChanges = (messageId) => {
     const confirmedAt = new Date().toISOString();
     setTasks((current) =>
-      current.map((task) => ({
+      current.map((task) => !task.messages.some(m => m.id === messageId) ? task : ({
         ...task,
         messages: task.messages.map((message) =>
           message.id === messageId
@@ -4456,7 +4925,7 @@ function App() {
     { path, content, savedAt },
   ) => {
     setTasks((current) =>
-      current.map((task) => ({
+      current.map((task) => !task.messages.some(m => m.id === messageId) ? task : ({
         ...task,
         messages: task.messages.map((message) => {
           if (message.id !== messageId) return message;
@@ -4528,19 +4997,20 @@ function App() {
         setExternalControlOpen(true);
       }} />
       {!welcomeOpen && <div className="app-content">
-        {!sidebarCollapsed && (
-          <Sidebar
-            tasks={tasks}
+        {sidebarRendered && (
+          <StableSidebar
+            collapsed={sidebarCollapsed}
+            tasks={projectTasks}
             onOpenAccountSettings={() => openApplicationSettings("account")}
             activeTaskId={activeTaskId}
             onSelectTask={setActiveTaskId}
             onNewTask={requestNewTask}
             onRenameTask={renameTaskById}
             onDeleteTask={deleteTask}
-            onToggleKnowledge={(taskId) => {
+            onToggleKnowledge={projectKnowledgeEnabled ? (taskId) => {
               setTasks((current) => current.map((task) => task.id === taskId ? { ...task, knowledgeEnabled: !task.knowledgeEnabled } : task));
               setNotice(tr("已修改本任务项目知识开关，下次运行生效；不会自动注入知识。", "Task knowledge setting updated for the next run. No knowledge is automatically injected."));
-            }}
+            } : undefined}
             onNotice={setNotice}
             runningTaskIds={runningTaskIds}
             searchOpen={searchOpen}
@@ -4568,6 +5038,7 @@ function App() {
           {activeTask ? (
             <TaskWorkspace
               task={activeTask}
+              creativePlugins={creativePlugins}
               roleCreationRequest={roleCreationRequest}
               onRoleCreationConsumed={() => setRoleCreationRequest(null)}
               providers={providers}
@@ -4583,6 +5054,9 @@ function App() {
               onPause={pauseActiveRun}
               onResume={resumeActiveRun}
               onRetry={retryMessage}
+              onDismissStoppedNotice={(taskId, messageId) => setTasks(current => updateTaskMessageById(current, taskId, messageId, dismissStoppedRunNotice))}
+              pendingAutomaticRetry={pendingAutomaticRetries[activeTask.id]}
+              onCancelAutomaticRetry={() => automaticRetryQueue.current.cancel(activeTask.id)}
               onRevert={revertMessageChanges}
               onRestoreAnchor={(messageId) =>
                 restoreTaskToAnchor(activeTask.id, messageId)
@@ -4623,6 +5097,7 @@ function App() {
       {!welcomeOpen && newTaskOpen && (
         <NewTaskModal
           providers={providers}
+          showProjectKnowledge={projectKnowledgeEnabled}
           projects={projects}
           initialProjectId={newTaskProjectId}
           onClose={() => setNewTaskOpen(false)}
@@ -4633,6 +5108,10 @@ function App() {
       {applicationSettingsOpen && (
         <ApplicationSettingsModal
           task={activeTask}
+          creativePlugins={creativePlugins}
+          onCreativePluginChange={changeCreativePlugin}
+          automaticRetry={automaticRetry}
+          onAutomaticRetryChange={changeAutomaticRetry}
           onUpdateTask={updateActiveTask}
           onCreateRoleWithAgent={() => {
             if (!activeTask) return;

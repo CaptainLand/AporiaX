@@ -1,6 +1,7 @@
 import { mkdtemp, mkdir, readdir, lstat, realpath, readFile, writeFile, rm } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import { verifyNativeFileTarget } from '../runtime/file-access-policy.js';
+import { createHash } from 'node:crypto';
 import { mutateWorkspaceFiles } from '../runtime/workspace-mutations.js';
 
 const OMIT = /^(?:\.git|\.aporiax|node_modules|\.venv|venv|dist|release|coverage|\.ssh|\.aws|\.azure|\.gnupg|\.kube|\.env(?:\..*)?|credentials(?:\.json)?|.*\.(?:pem|key|p12|pfx))$/i;
@@ -41,7 +42,14 @@ export async function prepareTemporaryWorkspace({ workspacePath, dataDirectory, 
     }
     await walk(path); return result;
   }
-  try { for (const [path, value] of await inventory(source, workspace, true)) baseline.set(path, value); }
+  const recordBaseline = async () => {
+    const files = [...baseline].map(([path, value]) => [path, createHash('sha256').update(value).digest('hex')]);
+    await writeFile(join(directory, 'baseline.json'), JSON.stringify({ version: 1, files }), { mode: 0o600, flag: 'wx' });
+  };
+  try {
+    for (const [path, value] of await inventory(source, workspace, true)) baseline.set(path, value);
+    await recordBaseline();
+  }
   catch (error) { await rm(directory, { recursive: true, force: true }); throw error; }
   return { workspacePath: workspace,
     async finish(result, { cancelled = false, signal: finishSignal = signal } = {}) {
@@ -65,6 +73,8 @@ export async function prepareTemporaryWorkspace({ workspacePath, dataDirectory, 
         }
         await mutateWorkspaceFiles({ workspaceRoot: source, edits, signal: finishSignal, recoveryDirectory: join(dataDirectory, 'file-recovery') });
         baseline.clear(); for (const [path, value] of after) baseline.set(path, value);
+        // Leave the old marker stale on an IO failure: the sweep will retain the copy.
+        try { await rm(join(directory, 'baseline.json')); await recordBaseline(); } catch {}
         return { ...result, integrated: true };
       } catch (error) {
         return { ...result, status: 'partial', retainedWorkspace: workspace,

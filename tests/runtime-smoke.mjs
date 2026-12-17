@@ -855,6 +855,7 @@ try {
   );
 
   const localSandboxResponses = [
+    createToolDelta("local-sandbox-tools", "enable_task_tools", { groups: ["terminal"] }),
     createToolDelta("local-sandbox-command", "run_command", {
       command: "npm test",
       cwd: ".",
@@ -868,7 +869,7 @@ try {
   let englishSystemPrompt = "";
   globalThis.fetch = async (_url, options) => {
     const requestBody = JSON.parse(options.body);
-    englishSystemPrompt = requestBody.messages?.[0]?.content || "";
+    englishSystemPrompt = requestBody.messages.filter(m => m.role === "system").map(m => m.content).join("\n");
     const delta = localSandboxResponses[localSandboxIndex];
     localSandboxIndex += 1;
     if (!delta) {
@@ -924,19 +925,20 @@ try {
   assert.equal(localSandboxHarnessResult.status, "completed");
   assert.equal(localSandboxExecutorCalled, true);
   assert.equal(localSandboxApprovals, 1);
-  assert.equal(localSandboxHarnessResult.steps[0]?.success, true);
+  const commandStep = localSandboxHarnessResult.steps.find(step => step.name === "run_command");
+  assert.equal(commandStep?.success, true);
   assert.equal(
-    localSandboxHarnessResult.steps[0]?.command,
+    commandStep?.command,
     "npm test",
   );
   assert.match(
     englishSystemPrompt,
-    /Reply to the user in English/,
+    /Reply (?:to the user )?in English/,
     "the selected interface language must reach the Harness system prompt",
   );
   assert.match(
     englishSystemPrompt,
-    /temporary copy of the authorized workspace/,
+    /temporary workspace copy with conflict-checked syncing.*not OS isolation/,
     "the Harness must describe local workspace isolation accurately",
   );
 
@@ -987,8 +989,9 @@ try {
     "utf8",
   );
   const subagentResponses = [
+    createToolDelta("sub-tools", "enable_task_tools", { groups: ["agents"] }),
     createToolDelta("delegate-1", "delegate_subagent", {
-      role: "explore",
+      role: "subagent",
       task: "Read architecture.txt and report the runtime persistence mechanism.",
       scope: ["architecture.txt"],
       background: false,
@@ -1054,7 +1057,7 @@ try {
     const body = JSON.parse(options.body);
     const requestMessages = body.messages || [];
     const systemText = String(requestMessages[0]?.content || "");
-    if (/explore subagent/i.test(systemText)) {
+    if (/You are an AporiaX Subagent/i.test(systemText)) {
       backgroundChildRequests += 1;
       const hasToolResult = requestMessages.some(
         (message) => message.role === "tool",
@@ -1068,6 +1071,7 @@ try {
       );
     }
     backgroundParentRequests += 1;
+    if (backgroundParentRequests === 1) return createSseResponse(createToolDelta("background-tools", "enable_task_tools", { groups: ["agents"] }));
     const hasCollectedResults = requestMessages.some(
       (message) =>
         message.role === "user" &&
@@ -1098,7 +1102,7 @@ try {
     }
     return createSseResponse(
       createToolDelta("delegate-background-1", "delegate_subagent", {
-        role: "explore",
+        role: "subagent",
         task: "Inspect architecture.txt in the background.",
         scope: ["architecture.txt"],
         background: true,
@@ -1125,7 +1129,7 @@ try {
   assert.equal(backgroundSubagentResult.status, "completed");
   assert.equal(backgroundSubagentResult.subagents.length, 1);
   assert.equal(backgroundSubagentResult.subagents[0].status, "completed");
-  assert.equal(backgroundParentRequests, 4);
+  assert.equal(backgroundParentRequests, 5);
   assert.equal(backgroundChildRequests, 2);
   assert.equal(
     backgroundEvents.some(
@@ -1174,12 +1178,13 @@ try {
       name: "runtime-self-check-fixture",
       type: "module",
       scripts: {
-        test: "node --check checked.js",
+        test: "node --check core/checked.js",
       },
     }),
     "utf8",
   );
   const scriptedModelResponses = [
+    createToolDelta("check-tools", "enable_task_tools", { groups: ["planning","workspace_read","workspace_write","terminal","agents","verify"] }),
     createToolDelta("plan-1", "update_plan", {
       explanation: "先实现，再验证并交付。",
       steps: [
@@ -1198,7 +1203,7 @@ try {
       ],
     }),
     createToolDelta("write-1", "write_file", {
-      path: "checked.js",
+      path: "core/checked.js",
       content: "export const checked = true;\n",
     }),
     createToolDelta("explicit-review-1", "request_self_check", { reason: "Review initial implementation", verification: [] }),
@@ -1225,11 +1230,11 @@ try {
       case_sensitive: true,
     }),
     createToolDelta("patch-1", "apply_patch", {
-      path: "checked.js",
+      path: "core/checked.js",
       old_text: "checked = true",
       new_text: "checked = 'reviewed'",
     }),
-    createToolDelta("explicit-review-2", "request_self_check", { reason: "Review patched module", verification: [{ command: "npm run test", cwd: ".", reason: "Syntax check for checked.js" }] }),
+    createToolDelta("explicit-review-2", "request_self_check", { reason: "Review patched module", verification: [{ command: "npm run test", cwd: ".", reason: "Syntax check for core/checked.js" }] }),
     { content: "实现与显式检查均已完成。" },
   ];
   let scriptedResponseIndex = 0;
@@ -1246,7 +1251,7 @@ try {
       return createSseResponse(
         stagedReviewRound % 2 === 1
           ? createToolDelta("staged-review-read", "read_file", {
-              path: "checked.js",
+              path: "core/checked.js",
             })
           : {
               content: JSON.stringify({
@@ -1289,7 +1294,7 @@ try {
       return createSseResponse(
         understandingCuratorRound === 1
           ? createToolDelta("understanding-read", "read_file", {
-              path: "checked.js",
+              path: "core/checked.js",
             })
           : {
               content: JSON.stringify({
@@ -1298,12 +1303,12 @@ try {
                   {
                     operation: "upsert",
                     category: "module",
-                    content: "checked.js exports the reviewed marker used by the runtime fixture.",
+                    content: "core/checked.js exports the reviewed marker used by the runtime fixture.",
                     confidence: 0.91,
                     evidence: [
                       {
                         type: "file",
-                        reference: "checked.js",
+                        reference: "core/checked.js",
                         detail: "Read after the progressive self-check passed.",
                       },
                     ],
@@ -1333,7 +1338,11 @@ try {
   await (await createProjectUnderstandingStore({
     baseDirectory: join(testRoot, "understanding-integration"), workspaceRoot: testRoot,
   })).setSettings({ autoCurate: true, useForContext: true });
+  const { defaultRoleSettings } = await import("../shared/professional-roles.js");
+  const reviewSettings = defaultRoleSettings();
+  for (const role of reviewSettings.profiles) role.enabled = true;
   const harnessResult = await runTestHarness({
+    roleSettings: reviewSettings,
     runId: "runtime-understanding-run",
     taskId: "runtime-understanding-task",
     workspacePath: testRoot,
@@ -1341,6 +1350,7 @@ try {
     thinking: false,
     effort: "high",
     permission: "workspace-write",
+    executionMode: "isolated",
     approvalMode: "sandbox-auto",
     understandingDirectory: join(testRoot, "understanding-integration"),
     knowledgeEnabled: true, knowledgeProjectId: "legacy",
@@ -1386,7 +1396,7 @@ try {
     "a changed file version must be reviewed again after a later patch",
   );
   assert.deepEqual(harnessResult.selfCheck?.reviewedFiles, [
-    "checked.js",
+    "core/checked.js",
   ]);
   assert.equal(harnessResult.selfCheck?.verification?.passed, true);
   assert.equal(
@@ -1399,7 +1409,7 @@ try {
   assert.equal(stagedVerifyRound, 0);
   assert.ok(harnessResult.steps.some((step) => step.name === "run_command" && step.success), "deterministic verification still executes the real command");
   assert.equal(
-    await readFile(join(testRoot, "checked.js"), "utf8"),
+    await readFile(join(testRoot, "core", "checked.js"), "utf8"),
     "export const checked = 'reviewed';\n",
   );
   assert.equal(scriptedResponseIndex, scriptedModelResponses.length);
@@ -1441,7 +1451,7 @@ try {
       (event) =>
         event.type === "tool.started" &&
         event.tool === "write_file" &&
-        event.path === "checked.js",
+        event.path === "core/checked.js",
     ),
     true,
     "live tool events should identify the file currently being edited",
@@ -1514,7 +1524,7 @@ try {
     }
     unifiedParentRound += 1;
     return createSseResponse(
-      unifiedParentRound === 1
+      unifiedParentRound === 1 ? createToolDelta("knowledge-tools", "enable_task_tools", {groups:["extensions"]}) : unifiedParentRound === 2
         ? createToolDelta("stage-preference", "remember_project_fact", {
             category: "preference",
             content: "Use concise Simplified Chinese responses for this project.",
@@ -1530,6 +1540,7 @@ try {
     baseDirectory: unifiedUnderstandingDirectory, workspaceRoot: unifiedMemoryRoot,
   })).setSettings({ autoCurate: true, useForContext: true });
   const unifiedMemoryResult = await runTestHarness({
+    roleSettings: reviewSettings,
     runId: "unified-understanding-run",
     taskId: "unified-understanding-task",
     workspacePath: unifiedMemoryRoot,
@@ -1612,7 +1623,7 @@ try {
     }
     deferredParentRound += 1;
     return createSseResponse(
-      deferredParentRound === 1
+      deferredParentRound === 1 ? createToolDelta("deferred-tools", "enable_task_tools", {groups:["extensions"]}) : deferredParentRound === 2
         ? createToolDelta("deferred-memory", "remember_project_fact", {
             category: "preference",
             content: "Use concise release notes for this project.",
@@ -1625,6 +1636,7 @@ try {
     baseDirectory: deferredUnderstandingDirectory, workspaceRoot: deferredUnderstandingRoot,
   })).setSettings({ autoCurate: true, useForContext: true });
   const deferredResult = await runTestHarness({
+    roleSettings: reviewSettings,
     runId: "deferred-understanding-run",
     taskId: "deferred-understanding-task",
     workspacePath: deferredUnderstandingRoot,
@@ -1674,6 +1686,7 @@ try {
   const autoSelfCheckRoot = join(testRoot, "auto-self-check");
   await mkdir(autoSelfCheckRoot, { recursive: true });
   const autoSelfCheckResponses = [
+    createToolDelta("selfcheck-tools", "enable_task_tools", {groups:["workspace_read","workspace_write","verify"]}),
     createToolDelta("auto-write", "write_file", {
       path: "auto.js",
       content: "export const ready = true;\n",
@@ -1727,6 +1740,7 @@ try {
   const commandSnapshotRoot = join(testRoot, "command-snapshot");
   await mkdir(commandSnapshotRoot, { recursive: true });
   const commandSnapshotResponses = [
+    createToolDelta("command-tools", "enable_task_tools", {groups:["workspace_read","terminal","verify"]}),
     createToolDelta("command-create", "run_command", {
       command:
         "node -e \"require('fs').writeFileSync('command-created.js','export const commandCreated = true;\\\\n')\"",
@@ -1768,6 +1782,7 @@ try {
     effort: "high",
     permission: "workspace-write",
     approvalMode: "sandbox-auto",
+    requestApproval: async () => ({ approved: true }),
     messages: [
       {
         role: "user",
@@ -1866,6 +1881,7 @@ try {
   const officeRoot = join(testRoot, "office-workspace");
   await mkdir(officeRoot, { recursive: true });
   const officeModelResponses = [
+    createToolDelta("office-tools", "enable_task_tools", {groups:["office","verify"]}),
     createToolDelta("sheet-1", "create_spreadsheet", {
       path: "销售看板.xlsx",
       title: "销售看板",
@@ -1978,6 +1994,7 @@ try {
   const plainRoot = plainGitRoot;
   assert.equal(resolve(plainRoot).startsWith(`${resolve('.')}${sep}`), false);
   const plainGitResponses = [
+    createToolDelta("plain-git-tools", "enable_task_tools", {groups:["git"]}),
     createToolDelta("plain-git-status", "git_status", {}),
     {
       content:
@@ -2005,8 +2022,9 @@ try {
     ],
   });
   assert.equal(plainGitResult.status, "completed");
-  assert.equal(plainGitResult.steps[0]?.success, true, JSON.stringify(plainGitResult.steps[0]));
-  assert.equal(plainGitResult.steps[0]?.skipped, true);
+  const plainStatus = plainGitResult.steps.find(step => step.name === "git_status");
+  assert.equal(plainStatus?.success, true, JSON.stringify(plainStatus));
+  assert.equal(plainStatus?.skipped, true);
   assert.doesNotMatch(plainGitResult.content, /<svg/i);
   assert.match(plainGitResult.content, /✅/, "Unicode content is preserved; stripping it can corrupt file links");
 
@@ -2032,6 +2050,7 @@ try {
   );
 
   const gitModelResponses = [
+    createToolDelta("git-tools", "enable_task_tools", {groups:["git"]}),
     createToolDelta("git-status-1", "git_status", {}),
     createToolDelta("git-diff-1", "git_diff", {
       path: "tracked.txt",

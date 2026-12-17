@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { BROWSER_CAPABILITIES, registerBrowserScreenshot } from '../runtime/browser-evidence.js';
 import { isBrowserConsoleShortcut } from '../../shared/browser-shortcuts.js';
+import { samePreviewDocument } from '../runtime/preview-verification.js';
+import { markToolPreflightFailure } from '../runtime/durable-run.js';
 import {
   isAllowedBrowserNavigation,
   isNavigationAbort,
@@ -37,6 +39,17 @@ function inspectPage(input = {}, operation = "snapshot") {
     });
   }
   const el = matches.find(el => visible(el) || (operation === 'upload' && input.mode !== 'drop' && el.matches('input[type=file]')));
+  if (operation === 'inspect-preview-control') {
+    if (input.property === 'visible') return { found: matches.length > 0, value: Boolean(el) };
+    if (!el) return { found: false };
+    if (input.property === 'text') return { found: true, value: (el.innerText || '').trim().slice(0, 160) };
+    if (input.property === 'value') return { found: true,
+      value: el.matches('input[type=range],input[type=number],select,progress,meter') ? String(el.value).slice(0, 160) : null };
+    if (input.property === 'checked') return { found: true, value: typeof el.checked === 'boolean' ? el.checked : null };
+    if (input.property === 'disabled') return { found: true, value: el.matches(':disabled,[aria-disabled="true"]') };
+    if (['aria-pressed', 'aria-valuetext', 'aria-selected'].includes(input.property)) return { found: true, value: el.getAttribute(input.property)?.slice(0, 160) ?? null };
+    return { found: true, value: null };
+  }
   if (!el) return { found: false };
   el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
   const rect = el.getBoundingClientRect();
@@ -93,9 +106,11 @@ export class WorkbenchBrowserSession {
     this.publish = publish; this.entries = []; this.problems = [];
     this.consoleToggleSeq = 0;
     this.status = "ready"; this.pending = Promise.resolve(); this.action = ""; this.closed = false; this.agentUsed = owner === "agent";
+    this.navigationRevision = 0;
+    this.controlRevision = 0;
     this.view = new WebContentsView({ webPreferences: {
       partition: profilePartition || `workbench-${randomUUID()}`, nodeIntegration: false, contextIsolation: true,
-      sandbox: true, webSecurity: true, backgroundThrottling: false,
+      sandbox: true, webSecurity: true, backgroundThrottling: true,
     } });
     this.wc = this.view.webContents;
     this.wc.session.setPermissionRequestHandler((_wc, _p, callback) => callback(false));
@@ -107,6 +122,8 @@ export class WorkbenchBrowserSession {
     this.wc.setWindowOpenHandler(({ url }) => {
       try {
         const next = normalizeBrowserUrl(url);
+        if (this.automaticPreviewUrl && !this.containsAutomaticPreviewUrl(next)) return { action: 'deny' };
+        this.navigationRevision++;
         queueMicrotask(() => {
           void this.loadPage(next).catch((error) => this.note("error", error.message));
         });
@@ -116,10 +133,14 @@ export class WorkbenchBrowserSession {
       return { action: "deny" };
     });
     const guard = (event, url) => {
-      if (!isAllowedBrowserNavigation(navigationTarget(event, url))) event.preventDefault();
+      const target = navigationTarget(event, url);
+      if (!isAllowedBrowserNavigation(target) || (this.automaticPreviewUrl && !this.containsAutomaticPreviewUrl(target))) event.preventDefault();
     };
     this.wc.on("will-navigate", guard);
     this.wc.on("will-redirect", guard);
+    this.wc.on('did-start-navigation', (details, _url, isInPlace, isMainFrame) => {
+      if ((details.isMainFrame ?? isMainFrame) && !(details.isSameDocument ?? isInPlace)) this.navigationRevision++;
+    });
     this.wc.on("console-message", (event) => {
       this.note(event.level || "info", event.message || "");
     });
@@ -188,7 +209,7 @@ export class WorkbenchBrowserSession {
     title: this.closed ? "已结束的浏览器" : this.wc.getTitle() || "Browser", url: this.closed ? "" : this.wc.getURL(),
     owner: this.owner, agentUsed: Boolean(this.agentUsed), status: this.closed ? "closed" : this.status, action: this.action,
     rememberLogin: this.rememberLogin, localPreview: Boolean(this.htmlPreviewPath),
-    present: Boolean(this.present), consoleToggleSeq: this.consoleToggleSeq }; }
+    present: Boolean(this.present), presentationId: this.presentationId, consoleToggleSeq: this.consoleToggleSeq }; }
   changed() { this.publish(this.state()); }
   claimForAgent() {
     this.agentUsed = true;
@@ -201,20 +222,43 @@ export class WorkbenchBrowserSession {
     return this;
   }
   note(type, text) { this.entries.push({ type, text: String(text).slice(0, 2000) }); this.entries = this.entries.slice(-100); this.changed(); }
-  evaluate(input, operation) {
-    if (this.closed) throw new Error("Browser session has ended.");
-    return this.wc.executeJavaScriptInIsolatedWorld(1001, [{ code: `(${inspectPage.toString()})(${JSON.stringify(input)},${JSON.stringify(operation)})` }]);
+  containsAutomaticPreviewUrl(value) {
+    if (!this.automaticPreviewUrl || (this.serverOwner && !this.serverOwner.active())) return false;
+    try {
+      const base = new URL(this.automaticPreviewUrl), target = new URL(value);
+      return target.origin === base.origin && target.pathname.startsWith(base.pathname.slice(0, base.pathname.lastIndexOf('/') + 1));
+    } catch { return false; }
   }
-  async locate(input, operation = "locate") {
-    if (!["selector", "role", "label", "placeholder", "text"].some((k) => input[k])) throw new Error("A browser locator is required.");
+  assertAutomaticPreview(expectedDocument) {
+    if (this.closed || this.wc.isDestroyed() || this.owner !== 'agent' || !this.containsAutomaticPreviewUrl(this.wc.getURL()) ||
+        (expectedDocument && !samePreviewDocument(expectedDocument, this.wc.getURL())))
+      throw new Error('BROWSER_PREVIEW_SCOPE_CHANGED: The run-owned preview is no longer active.');
+  }
+  evaluate(input, operation, automatic = false, expectedDocument = null) {
+    if (this.closed) throw new Error("Browser session has ended.");
+    if (automatic) this.assertAutomaticPreview(expectedDocument);
+    const invoke = `(${inspectPage.toString()})(${JSON.stringify(input)},${JSON.stringify(operation)})`;
+    if (!automatic) return this.wc.executeJavaScriptInIsolatedWorld(1001, [{ code: invoke }]);
+    const expected = new URL(expectedDocument || this.automaticPreviewUrl);
+    const prefix = expected.pathname.slice(0, expected.pathname.lastIndexOf('/') + 1);
+    const pathCheck = expectedDocument ? `location.pathname === ${JSON.stringify(expected.pathname)} && location.search === ${JSON.stringify(expected.search)}`
+      : `location.pathname.startsWith(${JSON.stringify(prefix)})`;
+    const code = `location.origin === ${JSON.stringify(expected.origin)} && ${pathCheck} ? ${invoke} : null`;
+    return this.wc.executeJavaScriptInIsolatedWorld(1001, [{ code }]).then(result => {
+      if (result == null) throw new Error('BROWSER_PREVIEW_SCOPE_CHANGED: The run-owned preview is no longer active.');
+      return result;
+    });
+  }
+  async locate(input, operation = "locate", automatic = false, expectedDocument) {
+    if (!["selector", "role", "label", "placeholder", "text"].some((k) => input[k])) throw markToolPreflightFailure(new Error("A browser locator is required."));
     const deadline = Date.now() + 7000;
     do {
       if (this.closed) throw new Error("Browser session has ended.");
-      const result = await this.evaluate(input, operation);
+      const result = await this.evaluate(input, operation, automatic, expectedDocument);
       if (result.found) return result;
       await new Promise((r) => setTimeout(r, 100));
     } while (Date.now() < deadline);
-    throw new Error("No visible, enabled and unobscured element matched the locator.");
+    throw markToolPreflightFailure(new Error("No visible, enabled and unobscured element matched the locator."));
   }
   async snapshot() {
     await this.ready;
@@ -250,29 +294,42 @@ export class WorkbenchBrowserSession {
     return this.wc.getURL();
   }
   async open(input) { return this.actionRun("正在导航", async () => { await this.loadPage(normalizeBrowserUrl(input.url)); return this.snapshot(); }); }
-  async click(input) { return this.actionRun("正在点击", async () => {
+  async observePreviewControl(input, expectedDocument) { return this.actionRun('正在检查控件', () =>
+    this.evaluate(input, 'inspect-preview-control', true, expectedDocument)); }
+  async click(input, { automatic = false, expectedDocument } = {}) { return this.actionRun("正在点击", async () => {
     // Semantic DOM activation also works while the native view is hidden.
     // Unlike Playwright this is not a trusted OS click; file pickers/popups stay blocked.
-    await this.locate(input, "click");
-    return this.snapshot();
+    await this.locate(input, "click", automatic, expectedDocument);
+    return expectedDocument ? { clicked: true } : this.snapshot();
   }); }
-  async fill(input) { return this.actionRun("正在输入", async () => {
-    if (typeof input.value !== "string" || input.value.length > 20000) throw new Error("Invalid fill value.");
-    await this.locate(input, "fill"); return this.snapshot();
+  async fill(input, { automatic = false } = {}) { return this.actionRun("正在输入", async () => {
+    if (typeof input.value !== "string" || input.value.length > 20000) throw markToolPreflightFailure(new Error("Invalid fill value."));
+    await this.locate(input, "fill", automatic); return this.snapshot();
   }); }
-  async press(input) { return this.actionRun("正在按键", async () => {
-    if (["selector", "role", "label", "placeholder", "text"].some((k) => input[k])) await this.locate(input, "focus");
-    const parts = String(input.key || "").split("+"); const key = parts.pop();
+  async press(input, { automatic = false, expectedDocument } = {}) { return this.actionRun("正在按键", async () => {
+    if (automatic) {
+      this.assertAutomaticPreview(expectedDocument);
+      await this.wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+    }
+    try {
+    const parts = String(input.key || "").split("+"); const name = parts.pop();
+    const key = expectedDocument && name === 'Space' ? ' ' : name;
     const modifiers = (parts.includes("Alt") ? 1 : 0) | (parts.includes("Control") ? 2 : 0) | (parts.includes("Meta") ? 4 : 0) | (parts.includes("Shift") ? 8 : 0);
     const keyCode = ({ Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Space: 32 })[key] || (key?.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    if (!keyCode) throw new Error("Unsupported browser key.");
+    if (!keyCode) throw markToolPreflightFailure(new Error("Unsupported browser key."));
+    if (["selector", "role", "label", "placeholder", "text"].some((k) => input[k])) await this.locate(input, "focus", automatic, expectedDocument);
     this.dispatchingInput = true;
     try {
+    if (automatic) this.assertAutomaticPreview(expectedDocument);
     await this.wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyDown", key, windowsVirtualKeyCode: keyCode, modifiers,
       ...(key === "Enter" ? { text: "\r" } : key.length === 1 && !modifiers ? { text: key } : {}) });
+    if (expectedDocument) this.assertAutomaticPreview(expectedDocument);
     await this.wc.debugger.sendCommand("Input.dispatchKeyEvent", { type: "keyUp", key, windowsVirtualKeyCode: keyCode, modifiers });
     } finally { this.dispatchingInput = false; }
-    return this.snapshot();
+    return expectedDocument ? { pressed: true } : this.snapshot();
+    } finally {
+      if (automatic) await this.wc.debugger.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: false }).catch(() => {});
+    }
   }); }
   async screenshot(input = {}) { return this.actionRun("正在截图", async () => {
     this.present = true; this.changed();
@@ -306,8 +363,9 @@ export class WorkbenchBrowserSession {
     return { path, temporary: true, browserSessionId: this.id, url: this.wc.getURL(),
       visualEvidence: registerBrowserScreenshot(bytes, { path, url: this.wc.getURL(), browserSessionId: this.id }) };
   }); }
-  async select(input) { return this.actionRun('正在选择选项', async () => {
-    const result = await this.locate(input, 'select'); return { selected: result.selected, ...(await this.snapshot()) };
+  async select(input, { automatic = false, expectedDocument } = {}) { return this.actionRun('正在选择选项', async () => {
+    const result = await this.locate(input, 'select', automatic, expectedDocument);
+    return expectedDocument ? { selected: result.selected } : { selected: result.selected, ...(await this.snapshot()) };
   }); }
   async upload(input) { return this.actionRun('正在上传文件', async () => {
     await this.locate(input, 'upload');
@@ -316,6 +374,7 @@ export class WorkbenchBrowserSession {
   console() { return this.owner === "agent" ? { entries: this.entries } : { entries: [], paused: true }; }
   network() { return this.owner === "agent" ? { entries: this.problems } : { entries: [], paused: true }; }
   async takeover() {
+    this.controlRevision++;
     this.owner = "handoff"; this.changed();
     await this.pending; this.owner = "user"; this.changed(); return this.state();
   }

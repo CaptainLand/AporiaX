@@ -1,3 +1,4 @@
+import { withPresets } from './fixtures/role-settings.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -61,7 +62,7 @@ try {
     assert(mainRounds <= 3, 'Acceptance reminder must be bounded');
     return sse({ content: 'Claiming completion without reviewing the report.' });
   };
-  const result = await runHarness({ runId: 'missing-acceptance', workspacePath: root, permission: 'read-only', language: 'en',
+  const result = await runHarness({ roleSettings: withPresets('explore'), runId: 'missing-acceptance', workspacePath: root, permission: 'read-only', language: 'en',
     provider: { id: 'mock', name: 'Mock', vendor: 'openai', baseUrl: 'https://test.invalid/v1', apiKey: 'mock', models: [{ id: 'mock', supportsTools: true, contextWindow: 32000 }] }, modelId: 'mock',
     messages: [{ role: 'user', content: 'Delegate a focused workspace exploration.' }],
     requestApproval: async () => { throw new Error('No manual approval expected'); } });
@@ -89,7 +90,7 @@ try {
     return sse({ content: 'Project metadata written, not tested.' });
   };
   try {
-    const deferred = await runHarness({ runId: 'deferred-curator', workspacePath: root, permission: 'workspace-write', language: 'en',
+    const deferred = await runHarness({ roleSettings: withPresets('curator'), runId: 'deferred-curator', workspacePath: root, permission: 'workspace-write', language: 'en',
       // This exercises asynchronous curation, not the separate small-window
       // rejection gate. Leave room for the full native catalog and knowledge.
       provider: { id: 'mock', name: 'Mock', vendor: 'openai', baseUrl: 'https://test.invalid/v1', apiKey: 'mock', models: [{ id: 'mock', supportsTools: true, contextWindow: 64000 }] }, modelId: 'mock',

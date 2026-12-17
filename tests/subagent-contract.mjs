@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { TOOL_DEFINITIONS } from '../electron/runtime/native-tool-catalog.js';
 import { normalizeSubagentInput, SUBAGENT_ROLE_CONFIG } from '../electron/runtime/subagent-model.js';
 import { createAgentDefinitionRegistry } from '../electron/harness/agent-definitions.js';
-import { captureDelegationContext, syncDelegationContext, reviewWorkerResult, readWorkerOutcome, pendingWorkerReviews } from '../electron/runtime/subagent-contract.js';
+import { captureDelegationContext, syncDelegationContext, reviewWorkerResult, readWorkerOutcome, pendingWorkerReviews,
+  readDelegationContext, noteDelegationRead, assertDelegationConstraintsRead } from '../electron/runtime/subagent-contract.js';
 import { workerResultForModel } from '../electron/runtime/collect-workers.js';
 import { isHumanMessage, providerMessages } from '../electron/runtime/task-conversation.js';
 import { compactConversationForRequest } from '../electron/agent-context.js';
 import { sanitizeConversation } from '../electron/runtime/conversation.js';
+import { isReadOnlyNativeTool } from '../electron/runtime/durable-run.js';
 
 const delegate = TOOL_DEFINITIONS.find((tool) => tool.function.name === 'delegate_subagent').function.parameters;
 const collect = TOOL_DEFINITIONS.find((tool) => tool.function.name === 'collect_subagents').function.parameters;
@@ -15,10 +17,10 @@ assert(!collect.properties.write_scopes);
 const input = { role: 'builder', task: 'Update source only', write_scopes: ['src/a.js'] };
 assert(Object.keys(input).every((key) => Object.hasOwn(delegate.properties, key)), 'Executable Builder request must be valid under the advertised schema');
 assert.deepEqual(normalizeSubagentInput(input).writeScopes, ['src/a.js']);
-assert(!SUBAGENT_ROLE_CONFIG.builder.tools.has('run_command'));
+assert(SUBAGENT_ROLE_CONFIG.builder.tools.has('run_command'));
 const builder = createAgentDefinitionRegistry().resolve('builder');
-assert(!builder.tools.includes('run_command'));
-assert.match(builder.systemPrompt, /Do not run shell commands/);
+assert(builder.tools.includes('run_command'));
+assert.match(builder.systemPrompt, /not OS isolation/);
 
 const history = [
   { role: 'user', content: 'Keep the original palette. Do not add dependencies.' },
@@ -29,6 +31,31 @@ const history = [
 ];
 const context = captureDelegationContext(history, { enforce: false, requirements: [] });
 assert.equal(context.requests.length, 2);
+assert(isReadOnlyNativeTool('read_delegation_context'));
+const ids = context.requests.map(item => item.id);
+const search = readDelegationContext(context, {query:'PALETTE'});
+assert.deepEqual(search.requests.map(item => item.id),[ids[0]]);
+assert.match(search.requests[0].preview, /original palette/);
+const indexed = readDelegationContext(context, {max_chars: 30});
+assert.equal(indexed.nextOffset, 1);
+assert.deepEqual(readDelegationContext(context,{offset:indexed.nextOffset}).requests.map(item=>item.id), [ids[1]]);
+assert.throws(() => readDelegationContext(context,{request_ids:ids,revision:'old'}),/CONTEXT_CHANGED/);
+assert.throws(() => readDelegationContext(context,{request_ids:[ids[0],'missing']}),/Unknown/);
+assert.throws(() => readDelegationContext(context,{request_ids:[ids[0],ids[0]]}),/Duplicate/);
+const hidden = [{ aporiaUnreadRequirements: context.requests.map(({id,text}) => ({ requestId:id, offset:0, end:text.length })) }];
+const session = { delegationContext:context };
+noteDelegationRead(session, search);
+assert.throws(() => assertDelegationConstraintsRead(hidden,session), /REQUIREMENTS_UNREAD/);
+const first = readDelegationContext(context,{request_ids:ids,max_chars:8});
+assert.equal(first.nextOffset,1);
+assert.equal(first.pages[0].nextOffset,8);
+noteDelegationRead(session,first);
+noteDelegationRead(session,readDelegationContext(context,{request_ids:ids,offset:first.nextOffset}));
+assert.throws(() => assertDelegationConstraintsRead(hidden,session), /REQUIREMENTS_UNREAD/);
+noteDelegationRead(session,readDelegationContext(context,{request_id:ids[0],offset:first.pages[0].nextOffset}));
+assertDelegationConstraintsRead(hidden,session);
+session.delegationContext = { ...context,revision:'later' };
+assert.throws(() => assertDelegationConstraintsRead(hidden,session), /REQUIREMENTS_UNREAD/);
 assert(!JSON.stringify(context).includes('PRIVATE_PARENT_REASONING'));
 assert(!JSON.stringify(context).includes('IRRELEVANT_LOGS'));
 const messages = [{ role: 'system', content: 'Worker' }, { role: 'user', content: 'delegated', aporiaSource: 'delegation', aporiaPinned: true }];
@@ -50,7 +77,7 @@ assert(longContext.length < 48, 'The fixture must actually compact');
 assert(longContext.some((message) => message.content === 'delegated'), 'Original delegated task must survive compaction');
 assert(longContext.some((message) => message.content === 'Check only the header, do not modify other files.'), 'Follow-up scope must survive compaction');
 assert(longContext.some((message) => message.role === 'system' && message.content.includes('Only read the file.')), 'Original user requirements must survive compaction');
-assert.throws(() => captureDelegationContext([{ role: 'user', content: 'a'.repeat(80001) }]), /TOO_LARGE/);
+assert.equal(captureDelegationContext([{ role: 'user', content: 'a'.repeat(80001) }]).requests[0].text.length, 80001);
 
 const record = { agentId: 'b', role: 'builder', status: 'completed', collected: true, result: { reportId: 'b:1', integrated: true, evidence: [{ evidenceId: 'b:1:write', path: 'src/a.js' }], acceptance: { status: 'pending' } } };
 const review = { report_id: 'b:1', decision: 'accepted', reason: 'Checked the scoped implementation; tests intentionally not run.', evidence_ids: ['b:1:write'] };

@@ -14,8 +14,15 @@ const identity = (provider, model, protocol) => hash([provider.id, provider.base
   ...(provider.kind === 'chatgpt-personal' ? [provider.personalAccountBinding] : [])]);
 const publicAssistant = (message) => ({ content: message.content ?? "", tool_calls: message.tool_calls || [] });
 const invalid = (code) => Object.assign(new Error(code), { code, retryable: false });
+// JSON object order is not a tool schema change. Keep arrays and native
+// output/tool-call items exactly as provided.
+function canonicalSchema(value) {
+  if (Array.isArray(value)) return value.map(canonicalSchema);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalSchema(value[key])]));
+}
 function removePrivate(message, { deepseek = false } = {}) {
-  const { aporiaNative, aporiaContinuation, aporiaTaskBrief, aporiaSource, aporiaPinned, aporiaSupersededBy, aporiaBrowserEvidence, reasoning_content, ...wire } = message;
+  const { aporiaNative, aporiaContinuation, aporiaTaskBrief, aporiaSource, aporiaPinned, aporiaSupersededBy, aporiaBrowserEvidence, aporiaHistoryMeta, reasoning_content, ...wire } = message;
   return { ...wire, ...(deepseek && typeof reasoning_content === "string" ? { reasoning_content } : {}) };
 }
 function nativeState(message, binding, protocol) {
@@ -73,7 +80,7 @@ export function compileProviderWire(provider, body) {
   const tools = (body.tools || []).map(({ type, function: fn }) => {
     if (type !== "function" || !fn?.name) throw invalid("PROVIDER_TOOL_TYPE_UNSUPPORTED");
     return protocol === "responses"
-      ? { type: "function", name: fn.name, description: fn.description || "", parameters: fn.parameters, strict: false }
+      ? { type: "function", name: fn.name, description: fn.description || "", parameters: personal ? canonicalSchema(fn.parameters) : fn.parameters, strict: false }
       : { name: fn.name, description: fn.description || "", input_schema: fn.parameters };
   });
   const choice = typeof body.tool_choice === "object" ? body.tool_choice.function?.name : body.tool_choice;
@@ -130,10 +137,29 @@ export function compileProviderWire(provider, body) {
   const manual = !profile?.thinkingAlwaysOn && provider.anthropicThinking === "manual";
   const budget = provider.thinkingBudget ?? 2048;
   if (thinking && manual && (!Number.isSafeInteger(budget) || budget < 1024 || budget >= max)) throw invalid("ANTHROPIC_THINKING_BUDGET_INVALID");
+  // Add up to 3 Anthropic ephemeral cache breakpoints (limit is 4):
+  // system tail, tools tail, and latest user message tail (never mutate signed assistant blocks).
+  const cachedSystem = system.length
+    ? [...system.slice(0, -1), { ...system.at(-1), cache_control: { type: "ephemeral" } }]
+    : [];
+  const cachedTools = tools.length
+    ? [...tools.slice(0, -1), { ...tools.at(-1), cache_control: { type: "ephemeral" } }]
+    : [];
+  const cachedMessages = nativeMessages.map((msg) => ({ ...msg }));
+  for (let i = cachedMessages.length - 1; i >= 0; i -= 1) {
+    if (cachedMessages[i].role === "user" && Array.isArray(cachedMessages[i].content) && cachedMessages[i].content.length) {
+      const blocks = cachedMessages[i].content;
+      cachedMessages[i] = {
+        ...cachedMessages[i],
+        content: [...blocks.slice(0, -1), { ...blocks.at(-1), cache_control: { type: "ephemeral" } }],
+      };
+      break;
+    }
+  }
   return { protocol, binding, url: `${endpoint}/messages`,
     headers: { "anthropic-version": "2023-06-01", ...(provider.apiKey ? { "x-api-key": provider.apiKey } : {}) },
-    body: { model: body.model, messages: nativeMessages, ...(system.length ? { system } : {}), stream: true, max_tokens: max,
-      ...(tools.length ? { tools, tool_choice: choice && !["auto", "none", "required"].includes(choice) ? { type: "tool", name: choice } : { type: choice === "required" ? "any" : choice || "auto" } } : {}),
+    body: { model: body.model, messages: cachedMessages, ...(cachedSystem.length ? { system: cachedSystem } : {}), stream: true, max_tokens: max,
+      ...(cachedTools.length ? { tools: cachedTools, tool_choice: choice && !["auto", "none", "required"].includes(choice) ? { type: "tool", name: choice } : { type: choice === "required" ? "any" : choice || "auto" } } : {}),
       ...(thinking ? manual ? { thinking: { type: "enabled", budget_tokens: budget } }
         : { thinking: { type: "adaptive" }, output_config: { effort: body.reasoning_effort || profile?.defaultEffort || "high" } } : {}) } };
 }

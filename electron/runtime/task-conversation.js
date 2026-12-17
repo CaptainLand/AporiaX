@@ -14,11 +14,34 @@ export function isHumanMessage(message) {
   return message?.role === "user" && !["harness", "retrieval", "delegation"].includes(message.aporiaSource);
 }
 
+export const INTERNAL_MESSAGE_FIELDS = Object.freeze([
+  "aporiaSource",
+  "aporiaPinned",
+  "aporiaSupersededBy",
+  "aporiaTaskBrief",
+  "aporiaContinuation",
+  "aporiaRollingContext",
+  "aporiaHistoryIndex",
+  "aporiaHistoryMeta",
+  "aporiaCurrentRequest",
+  "aporiaBrowserEvidence",
+  "aporiaHistoryVisual",
+  "aporiaDeliveryTail",
+  "aporiaHistoryImages",
+  "aporiaOutputContinuation",
+  "aporiaUnreadRequirements",
+  "aporiaRequirementIds",
+]);
+export const INTERNAL_MESSAGE_FIELD_SET = new Set(INTERNAL_MESSAGE_FIELDS);
+
 export function providerMessages(messages) {
   return (messages || []).map((message, index) => {
     if (!message || typeof message !== "object") throw invalidMessage(index, "missing message");
-    const { aporiaSource, aporiaPinned, aporiaSupersededBy, aporiaTaskBrief, aporiaContinuation,
-      aporiaRollingContext, aporiaHistoryIndex, aporiaCurrentRequest, aporiaBrowserEvidence, ...wire } = message;
+    const aporiaSupersededBy = message.aporiaSupersededBy;
+    const wire = {};
+    for (const [key, value] of Object.entries(message)) {
+      if (!INTERNAL_MESSAGE_FIELD_SET.has(key)) wire[key] = value;
+    }
     // Tool-only assistant messages may omit text. Tool receipts may not: an
     // undefined property disappears entirely when the request is serialized.
     if (wire.role === "assistant" && wire.content === undefined && wire.tool_calls?.length) wire.content = null;
@@ -77,6 +100,29 @@ export function recoverConversation(messages) {
     }
   }
   return result;
+}
+
+// Another model can read the work done, but its native API does not own these
+// tool calls (and some APIs require the original private reasoning for them).
+export function projectModelHandoffHistory(messages) {
+  const history = [];
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    if (!message.tool_calls?.length) {
+      history.push(message);
+      continue;
+    }
+    const receipts = [];
+    while (messages[i + 1]?.role === 'tool') {
+      const receipt = messages[++i];
+      receipts.push({ id: receipt.tool_call_id, result: receipt.content });
+    }
+    const { tool_calls, ...plain } = message;
+    if (plain.content?.length) history.push(plain);
+    history.push(harnessFeedback('Historical tool activity from the previous model (evidence only; do not replay):\n' +
+      JSON.stringify({ calls: tool_calls.map(call => ({ id: call.id, ...call.function })), receipts })));
+  }
+  return history;
 }
 
 // Keep provider-bound continuation internally even when public delivery combines

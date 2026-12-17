@@ -16,9 +16,9 @@ try {
   const settings = defaultRoleSettings();
   assert.deepEqual(normalizeRoleSettings(settings), settings);
   assert.equal(effectiveRoleSettings(settings, { builderLimit: 0 }).builderLimit, 0);
-  assert.equal(effectiveRoleSettings(settings, { profiles: { explore: { instructions: 'ignored', skills: ['denied'], maxRequests: 3 } } }).profiles[0].maxRequests, 3);
-  assert.equal(effectiveRoleSettings(settings, { profiles: { explore: { instructions: 'ignored', skills: ['denied'] } } }).profiles[0].instructions, '');
-  assert.throws(() => normalizeRoleSettings({ ...settings, profiles: settings.profiles.slice(1) }), /内置/);
+  assert.equal(effectiveRoleSettings(settings, { profiles: { explore: { instructions: 'ignored', skills: ['denied'], maxRequests: 3 } } }).profiles.find(p => p.id === 'explore').maxRequests, 3);
+  assert.equal(effectiveRoleSettings(settings, { profiles: { explore: { instructions: 'ignored', skills: ['denied'] } } }).profiles.find(p => p.id === 'explore').instructions, '');
+  assert.throws(() => normalizeRoleSettings({ ...settings, profiles: settings.profiles.filter(p => p.id !== 'builder') }), /内置/);
   assert.throws(() => normalizeRoleSettings({ ...settings, builderLimit: -1 }));
   assert.throws(() => normalizeRoleSettings({ ...settings, profiles: [...settings.profiles, settings.profiles[0]] }), /重复/);
   const profile = { ...defaultRole('explore'), id: 'researcher', name: 'Research', skills: ['research'], knowledge: 'read' };
@@ -27,7 +27,7 @@ try {
   assert.throws(() => normalizeSubagentInput({ role: 'researcher', task: 'Read' }, [{ ...profile, enabled: false }]));
   const definition = roleDefinition(profile, { knowledge: true });
   const policy = createSubagentPermissionPolicy({ '*': 'allow', read_file: 'ask', project_knowledge: 'deny' }, 'explore', definition);
-  assert.equal(policy.write_file ?? policy['*'], 'deny'); assert.equal(policy.read_file, 'ask'); assert.equal(policy.project_knowledge, 'deny');
+  assert.equal(policy.write_file, 'allow'); assert.equal(policy.read_file, 'ask'); assert.equal(policy.project_knowledge, 'deny');
   assert(definition.tools.includes('read_skill_resource'));
   assert(!roleDefinition(profile, { knowledge: false, skills: false }).tools.includes('project_knowledge'));
   assert.throws(() => applyRoleThinking({ thinking: 'high' }, { supportsThinking: false }, 'plain', {}), /不能/);

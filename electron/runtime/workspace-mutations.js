@@ -7,6 +7,7 @@ import { serializeStorage } from '../storage/atomic-file.js';
 import { runtimeRecoveryDirectory, saveRuntimeCheckpoint } from './durable-run.js';
 import { filePathInside, nativeFilePath, nativeMutationScope, verifyNativeFileTarget } from './file-access-policy.js';
 import { hashFile } from '../storage/file-state.js';
+import { configureCheckpointFiles } from './checkpoint-files.js';
 
 const state = (bytes) => bytes == null ? { missing: true, hash: null, content: null }
   : bytes.filePath ? { missing: false, hash: bytes.sha256, content: { filePath: bytes.filePath }, mode: bytes.mode }
@@ -15,7 +16,7 @@ const inlineSnapshotBytes = 128_000;
 let configuredRecoveryDirectory = () => join(tmpdir(), 'aporiax-workspace-recovery');
 const trustedRecoveryRoots = new Set();
 // Main-process configuration only, not exposed to tools or renderer requests.
-export function configureWorkspaceRecoveryDirectory(readDirectory) { configuredRecoveryDirectory = readDirectory; }
+export function configureWorkspaceRecoveryDirectory(readDirectory) { configuredRecoveryDirectory = readDirectory; configureCheckpointFiles(readDirectory); }
 
 // Capture the approved version locally, even if the model only supplies a path.
 // Repeated inspection after approval prevents deletion of newer human edits.
@@ -68,7 +69,7 @@ export async function restoreWorkspaceSnapshot(workspaceRoot, path, snapshot, { 
   return mutateWorkspaceFiles({ workspaceRoot, edits: [{ path: target, before: previous, after: source }] });
 }
 /** Shared recoverable commit primitive. No claim of an OS-level multi-file transaction. */
-export async function mutateWorkspaceFiles({ workspaceRoot, edits, signal, recoveryDirectory, onPrepared, emit }) {
+export async function mutateWorkspaceFiles({ workspaceRoot, edits, signal, recoveryDirectory, onPrepared, beforeApply, emit }) {
   const scoped = nativeMutationScope(workspaceRoot);
   workspaceRoot = await realpath(workspaceRoot);
   if (!Array.isArray(edits) || !edits.length || edits.length > 1200) throw new Error('Invalid mutation batch.');
@@ -105,9 +106,10 @@ export async function mutateWorkspaceFiles({ workspaceRoot, edits, signal, recov
     signal?.throwIfAborted();
     const id = randomUUID();
     const result = await mergeBuilderFiles({ workspaceRoot, paths, before, after, recoveryRoot: directory, signal, emit,
-      beforeApply: scoped ? async path => {
+      beforeApply: scoped || beforeApply ? async path => {
         signal?.throwIfAborted();
-        await verifyNativeFileTarget(originalRoot, resolve(workspaceRoot, path), { writable: true });
+        if (scoped) await verifyNativeFileTarget(originalRoot, resolve(workspaceRoot, path), { writable: true });
+        await beforeApply?.(path);
       } : undefined,
       onPrepared: async (recovery) => {
         await saveRuntimeCheckpoint({ scopeId: `mutation:${id}`, phase: 'mutation-prepared', recovery });

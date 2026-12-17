@@ -1,7 +1,13 @@
 import { mkdir, readFile, rename, writeFile, lstat, rm, copyFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { defaultAppearance, validateAppearance, validateTheme, recoverAppearance, IMAGE_ID } from '../../shared/appearance.js';
+import { defaultAppearance, validateAppearance, validateTheme, recoverAppearance, IMAGE_ID, THEME_CAPABILITIES } from '../../shared/appearance.js';
+
+function sameCandidate(a, b) {
+  return a.name.normalize('NFC') === b.name.normalize('NFC') && a.base === b.base &&
+    THEME_CAPABILITIES.colorFields.every(key => a.colors[key] === b.colors[key]) &&
+    a.backgroundId === b.backgroundId && (!a.backgroundId || a.backgroundStrength === b.backgroundStrength);
+}
 
 export async function createAppearanceStore(dataDirectory, { onChanged = () => {} } = {}) {
   const directory = join(dataDirectory, 'appearance'), file = join(directory, 'themes.json');
@@ -47,6 +53,12 @@ export async function createAppearanceStore(dataDirectory, { onChanged = () => {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw Error('APPEARANCE_INVALID_ACTION');
         const allowed = { preferences: ['action', 'revision', 'enabled', 'selectedId', 'base'], save: ['action', 'revision', 'id', 'theme'], delete: ['action', 'revision', 'id'] }[input.action];
         if (!allowed || Object.keys(input).some(key => !allowed.includes(key))) throw Error('APPEARANCE_INVALID_ACTION');
+        // Replayed or simultaneous AI submissions are read-only when identical.
+        if (source === 'ai' && input.action === 'save' && !input.id && value.enabled && !error) {
+          const draft = validateTheme(input.theme);
+          const existing = value.themes.find(item => sameCandidate(item, draft));
+          if (existing) return { ...snapshot(), existingThemeId: existing.id };
+        }
         if (input.revision !== value.revision) throw Error('APPEARANCE_CHANGED');
         let next = structuredClone(value);
         if (input.action === 'preferences') {

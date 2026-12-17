@@ -70,6 +70,7 @@ export async function createLocalControlService({
   const directory = join(typeof dataDirectory === "function" ? dataDirectory() : dataDirectory, "local-control");
   if (!taskRuntime || typeof startRun !== "function") throw new TypeError("Local control requires a task runtime and task starter.");
   const store = await createControlStore(directory);
+  try { store.prune(); } catch (error) { console.warn("Control store maintenance failed", error?.code || error?.name); }
   const availableWorkspaces = () => listWorkspaces
     ? desktopWorkspaceCatalog(listWorkspaces, store.workspaces())
     : Promise.resolve(store.workspaces());
@@ -139,7 +140,7 @@ export async function createLocalControlService({
       ["result", "result.json", "application/json", resultJson],
       ["report", "report.md", "text/markdown", content],
     ].map(([suffix, name, mimeType, value]) => ({ id: `${run.runId}_${suffix}`, runId: run.runId, name, mimeType,
-      source: "virtual", value, bytes: Buffer.byteLength(value) }));
+      source: "virtual", resultPart: suffix, bytes: Buffer.byteLength(value) }));
   }
   async function collectFileArtifacts(run, result) {
     const artifacts = [];
@@ -442,7 +443,12 @@ export async function createLocalControlService({
     const offset = integer(query.offset, "offset", 0, 0, MAX_ARTIFACT_BYTES);
     const limit = integer(query.limit, "limit", 65536, 1, 65536);
     let bytes;
-    if (artifact.source === "virtual") bytes = Buffer.from(artifact.value, "utf8");
+    if (artifact.source === "virtual") {
+      const result = artifact.resultPart ? store.result(run.runId) : null;
+      const value = artifact.resultPart === "result" ? JSON.stringify(result, null, 2) :
+        artifact.resultPart === "report" ? String(result?.content || result?.summary || "") : artifact.value;
+      bytes = Buffer.from(value, "utf8");
+    }
     else {
       const root = await realpath(run.executionWorkspacePath || run.workspacePath).catch(() => null);
       const path = await realpath(artifact.path).catch(() => null);

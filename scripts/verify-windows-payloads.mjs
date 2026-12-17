@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, readdir, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join, resolve, relative } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -12,7 +11,7 @@ import { windowsReleaseArtifacts } from './windows-release-artifacts.mjs';
 // No installer is executed and no production registry/profile is accessed.
 export async function verifyWindowsPayloads(output, version, { includePortable = false } = {}) {
   const expected = join(resolve(output), 'win-unpacked');
-  const scratch = await mkdtemp(join(tmpdir(), 'aporiax-payload-qa-'));
+  const scratch = await mkdtemp(join(resolve(output), 'payload-check-'));
   const sevenZip = await getPath7za();
   const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
   async function files(directory) {
@@ -30,7 +29,7 @@ export async function verifyWindowsPayloads(output, version, { includePortable =
   const directories = {};
   for (const kind of windowsReleaseArtifacts(version, { includePortable }).payloadKinds) {
     const target = join(scratch, kind);
-    execFileSync(sevenZip, ['x', join(resolve(output), `AporiaX-${kind}-${version}-x64.exe`), '-o' + target, '-y', '-bso0', '-bsp0'], { windowsHide: true, timeout: 120000 });
+    execFileSync(sevenZip, ['x', join(resolve(output), `AporiaX-Local-${kind}-${version}-x64.exe`), '-o' + target, '-y', '-bso0', '-bsp0'], { windowsHide: true, timeout: 120000 });
     const extracted = await files(target);
     assert.equal(extracted.length, hashes.size, kind + ' payload file count differs from staging');
     for (const [name, wanted] of hashes) {

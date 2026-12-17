@@ -1,4 +1,5 @@
 import { compileProviderWire, normalizeNativeResponse } from "./native-provider-codec.js";
+import { createResponsesPrefixTracker } from "./responses-prefix-diagnostic.js";
 import { mergeTokenUsage, normalizeTokenUsage } from "./token-usage.js";
 import { beginRoleRequest, finishRoleRequest } from "./role-budget.js";
 import { providerChatEndpoint } from "../provider-config.js";
@@ -8,7 +9,7 @@ import { compileModelRequest } from "./request-compiler.js";
 import { randomUUID } from "node:crypto";
 import { runtimeRequestTrace, runtimeRunControl } from "./durable-run.js";
 import { isTemporaryNetworkError } from "./run-control.js";
-import { currentLoopRequestIdentity, prepareCloudRequest, rememberCloudReceipt, rememberCloudResult, rotateCloudRequest, rememberModelResponseRecovery } from "./cloud-request-identity.js";
+import { currentLoopRequestIdentity, prepareCloudRequest, reconcileError, rememberCloudReceipt, rememberCloudResult, rememberCloudAuthRejection, rotateCloudRequest, rememberModelResponseRecovery, saveCloudCandidate, restoreCloudCandidate } from "./cloud-request-identity.js";
 import { createModelResponseRecovery, probeModelRequest } from './model-response-recovery.js';
 import { saveRuntimeCheckpoint } from './durable-run.js';
 import { modelOutputBudget } from "./output-budget.js";
@@ -17,9 +18,17 @@ import { assertLocalControlActive, consumeLocalControlModelCall } from "../contr
 import { beginModelResponseDiagnostic } from "./model-response-diagnostics.js";
 import { createModelStreamProgress } from './model-stream-progress.js';
 import { estimateConversationTokens } from '../agent-context-core.js';
+import { cloudAuthRecoveryFor, isPreDispatchCloudAuthRejection } from '../../shared/cloud-auth-response.js';
+import { snapshotProviderKey } from './provider-key-rotation.js';
 
 const PROVIDER_MAX_ATTEMPTS = 3;
 const PROVIDER_TIMEOUT_MAX_ATTEMPTS = 2;
+const PRECONNECT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"]);
+
+function transportCauseCode(error) {
+  const code = error?.cause?.code;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : null;
+}
 
 function isProviderTimeoutError(error) {
   return (
@@ -59,6 +68,7 @@ function appendToolCallDelta(toolCalls, incomingCall) {
 }
 
 function cloudErrorMessage(code) {
+  if (code === "APORIA_PROVIDER_DURATION_LIMIT") return "Cloud 已达到服务配置的单次请求总时限，并非模型停止输出。";
   if (code === "PROVIDER_BUDGET_TEMPORARILY_HELD") return "Cloud 全站费用保护正在等待在途请求结算，当前任务进度会保留；这不是个人额度预占。";
   if (code === "QUOTA_TEMPORARILY_HELD") return "Cloud 额度正在被其他请求使用，等待结算后继续；当前进度会保留。";
   if (code === "PROVIDER_FINISH_LENGTH") return "模型达到单次输出上限，本轮尚未完成。已保留确认过的工作；请缩小下一步或明确继续，不要反复重跑整轮。";
@@ -70,6 +80,7 @@ function cloudErrorMessage(code) {
   if (code === "DESKTOP_ACCOUNT_SIGNED_OUT" || code === "APORIA_DEVICE_SESSION_REQUIRED") {
     return "请先登录 Aporia Account，再使用 Aporia Cloud 模型。";
   }
+  if (code === 'UNAUTHORIZED') return 'Aporia Cloud 登录验证未通过，请重新登录后再继续本轮。';
   if (code === "APORIA_RATE_LIMITED") {
     return "Aporia Cloud 当前并发请求较多，请稍后重试。";
   }
@@ -106,7 +117,7 @@ function createProviderError(provider, code, status = 0) {
   if (
     provider.kind === "aporia-cloud" &&
     [
-      "REQUEST_ALREADY_EXISTS", "IDEMPOTENCY_KEY_CONFLICT", "RETRY_PARENT_NOT_FOUND",
+      "REQUEST_ALREADY_EXISTS", "IDEMPOTENCY_KEY_CONFLICT", "RETRY_PARENT_NOT_FOUND", "APORIA_PROVIDER_DURATION_LIMIT",
       "PRICING_REVIEW_REQUIRED", "APORIA_USAGE_RECONCILIATION_REQUIRED", "INSUFFICIENT_CREDITS",
       "WEEKLY_QUOTA_EXHAUSTED",
       "DESKTOP_ACCOUNT_SIGNED_OUT",
@@ -124,6 +135,7 @@ function responseError(provider, payload, status, headers, streaming = false) {
     `${provider.name} API returned HTTP ${status}.`;
   const error = createProviderError(provider, typeof detail === "string" ? detail : JSON.stringify(detail), status);
   error.providerCode = payload?.error?.code || payload?.code || null;
+  error.modelHttpRejection = !streaming;
   if (provider.kind === 'chatgpt-personal') {
     error.retryable = false;
     if (/subscription_sharing_usage_(?:limit_exceeded|unavailable)/.test(String(error.providerCode)))
@@ -139,6 +151,8 @@ function responseError(provider, payload, status, headers, streaming = false) {
     const request = payload?.request;
     error.cloudRequestId = headers?.get("x-aporia-request-id") || payload?.requestId || request?.requestId || null;
     error.cloudUsageState = request?.usageState || (payload?.accountingPending ? "pending" : null);
+    error.cloudAccountingIndicated = Boolean(payload?.accountingPending || request || payload?.billing || payload?.usage);
+    error.cloudPreDispatchAuthRejected = !streaming && isPreDispatchCloudAuthRejection(status, payload, error.cloudRequestId);
     // HTTP errors can originate in a proxy after inference was accepted. A new
     // key is safe only with a matching, durably released no-dispatch receipt.
     error.retryWithNewCloudRequest = Boolean(!payload?.accountingPending && error.cloudRequestId &&
@@ -168,6 +182,19 @@ function assertKnownRequestSize(provider, body) {
   // This is the existing Cloud Fastify limit, not a new quota or guessed
   // DeepSeek context limit. Other providers learn from explicit 413 rejections.
   if (provider.kind !== "aporia-cloud") return;
+  if (body.model === 'aporia-cloud-default') {
+    const images = (body.messages || []).flatMap(message => Array.isArray(message.content) ? message.content.filter(part => part?.type === 'image_url') : []);
+    const bytes = images.reduce((sum, part) => {
+      const url = part.image_url?.url;
+      if (typeof url !== 'string') return sum;
+      const encoded = url.split(',', 2)[1] || '';
+      return sum + Math.floor(encoded.length * 3 / 4) - (encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0);
+    }, 0);
+    if (images.length > 8 || bytes > 5_500_000) {
+      throw Object.assign(new Error('当前 Cloud 模型单次请求最多 8 张图片、合计 5.5 MB（包括对话历史中的图片）。请分次发送、减少上下文图片或切换模型。'),
+        { code: 'CLOUD_IMAGE_LIMIT_EXCEEDED', status: 400, retryable: false, safeToRepair: false });
+    }
+  }
   const info = requestSizeInfo(provider, body);
   const limit = 8 * 1024 * 1024;
   if (info.requestBytes <= limit) return;
@@ -208,8 +235,12 @@ export async function callModelProvider({
   onEvent,
   requestTrace = {},
   maxAttempts = PROVIDER_MAX_ATTEMPTS,
+  responsesPrefixTracker = null,
 }) {
   assertLocalControlActive();
+  if (provider.kind === 'openai-compatible' && provider.readApiKey) {
+    provider = await snapshotProviderKey(provider, currentLoopRequestIdentity(), signal);
+  }
   body = compileModelRequest(body);
   const identity = provider.kind === "aporia-cloud" ? currentLoopRequestIdentity() : null;
   body = await prepareCloudWindDown(provider, body, identity, onEvent, signal);
@@ -220,48 +251,163 @@ export async function callModelProvider({
     return prepared.result;
   }
   const cloudTrace = prepared?.trace || { ...runtimeRequestTrace(), ...requestTrace, logicalRequestId: randomUUID(), clientRequestId: randomUUID() };
+  if (prepared?.replay) {
+    const result = await readRecoveredStream(prepared.replay);
+    const recovered = {...result,attemptUsage:result.usage};
+    await rememberCloudResult(identity,recovered,prepared.recoveredForFingerprint);
+    onEvent?.({type:'response.text.reconciled',content:result.message.content});
+    await observeCloudQuota(recovered.cloudQuotaSnapshot,onEvent);
+    return recovered;
+  }
+  async function readRecoveredStream(replay) {
+    try {
+      return await callModelProviderOnce({provider,body,signal,cloudTrace,replay,
+        onEvent:e=>{ if(!['response.delta','response.text.reconciled'].includes(e.type)) onEvent?.(e); }});
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      // A failed replay is not a failed inference. Never run model retry or
+      // accounting again because reading the already settled output failed.
+      throw reconcileError(identity, '暂时没能取回旧请求的回复，请稍后继续');
+    }
+  }
+  async function recoverCloudAuthentication(error) {
+    const auth = error.cloudAuthRecovery;
+    if (!identity || !auth || auth.refresh !== 'ready' || auth.replayed || signal?.aborted) throw error;
+    const guardedProvider = { ...provider, authenticatedFetch: (path, init) => {
+      auth.assertSession?.();
+      return provider.authenticatedFetch(path, { ...init, cloudAuthRecoveryAttempt: true, cloudAuthSessionGuard: auth.assertSession });
+    } };
+    onEvent?.({ type: 'response.cloud.auth', stage: 'reconciling' });
+    const resolveOriginal = async ({ allowDispatch = true } = {}) => {
+      const original = await prepareCloudRequest(identity, guardedProvider, body, requestTrace, signal, { allowDispatch });
+      auth.assertSession?.();
+      if (original.result) return original.result;
+      if (!original.replay) return null;
+      const result = await readRecoveredStream(original.replay);
+      onEvent?.({ type: 'response.text.reconciled', content: result.message.content });
+      return result;
+    };
+    try {
+      if (!identity.identity.serverRequestId && error.cloudAccountingIndicated)
+        throw reconcileError(identity, '网关已报告受理或计费信息，但没有可核对的服务端请求标识');
+      let result = await resolveOriginal();
+      if (!result) {
+        // Without a receipt the only permitted resend is the identical body/key,
+        // and only after the authenticated gateway advertises atomic deduplication.
+        // A different key requires a matching terminal non-dispatch receipt instead.
+        onEvent?.({ type: 'response.cloud.auth', stage: 'retrying' });
+        try {
+          result = await callModelProviderOnce({ provider: guardedProvider, body, signal, onEvent,
+            cloudTrace: identity.identity, cloudAuthRecoveryAttempt: true });
+        } catch (retryError) {
+          if (signal?.aborted || retryError?.name === 'AbortError') throw retryError;
+          if (retryError.code === 'REQUEST_ALREADY_EXISTS' && identity.identity.serverRequestId) {
+            result = await resolveOriginal({ allowDispatch: false });
+          } else {
+            retryError.retryable = false;
+            retryError.retryWithNewCloudRequest = false;
+            if (retryError.status === 401) {
+              retryError.cloudAuthRecovery = { refresh: 'ready', replayed: true };
+              retryError.message = 'Aporia Cloud 刷新凭证后仍拒绝了请求，已保留进度，未再次生成。';
+            }
+            throw retryError;
+          }
+        }
+      }
+      auth.assertSession?.();
+      onEvent?.({ type: 'response.cloud.auth', stage: 'recovered' });
+      return result;
+    } catch (error) {
+      if (!signal?.aborted) onEvent?.({ type: 'response.cloud.auth', stage: 'pending' });
+      throw error;
+    }
+  }
   let attemptUsage = null;
   // Personal plan requests have no cross-app idempotency receipt. Never replay
   // an ambiguous/partially streamed request or silently switch billing routes.
-  const attemptLimit = provider.kind === 'chatgpt-personal' ? 1 : Math.max(1, Math.min(PROVIDER_MAX_ATTEMPTS, Number.isInteger(maxAttempts) ? maxAttempts : PROVIDER_MAX_ATTEMPTS));
+  const personal = provider.kind === "chatgpt-personal";
+  const limit = Math.max(1, Math.min(PROVIDER_MAX_ATTEMPTS, Number.isInteger(maxAttempts) ? maxAttempts : PROVIDER_MAX_ATTEMPTS));
+  const attemptLimit = personal ? Math.min(2, limit) : limit;
   for (let attempt = 1; attempt <= attemptLimit; attempt += 1) {
     const budgetTicket = await beginRoleRequest(body);
     const started = performance.now();
+    let prefixComparison = null;
     onEvent?.({ type: "response.attempt.started", attempt });
     try {
-      const result = await callModelProviderOnce({
+      let result;
+      try { result = await callModelProviderOnce({
         provider,
         body,
         signal,
         onEvent,
         cloudTrace,
-      });
+        ...(personal && responsesPrefixTracker ? { observePrefixWire: wire => {
+          const requestScope = String(currentLoopRequestIdentity()?.scopeId || requestTrace?.agentId || 'main');
+          const prefixScope = requestScope.startsWith('rolling-summary:') ? 'rolling-summary' : requestScope;
+          prefixComparison = responsesPrefixTracker.compare(wire, prefixScope);
+        } } : {}),
+      }); } catch(error) {
+        if (provider.kind === 'aporia-cloud' && error.status === 401 && error.cloudAuthRecovery?.refresh === 'ready' && !error.cloudAuthRecovery.replayed) {
+          result = await recoverCloudAuthentication(error);
+        } else {
+          const id=identity?.identity.serverRequestId;
+          if (!id || signal?.aborted || process.env.APORIA_CLOUD_OUTPUT_WINDOW !== 'memory-120s' ||
+              !(error.code==='PROVIDER_STREAM_INCOMPLETE' || error.code==='REQUEST_ALREADY_EXISTS' || error instanceof TypeError)) throw error;
+          // GET only. Never re-enter dispatch or rotate an uncertain identity.
+          const replay = await provider.authenticatedFetch('/v1/requests/'+encodeURIComponent(id)+'/output',{
+            method:'GET',signal:AbortSignal.any([signal || new AbortController().signal,AbortSignal.timeout(5000)])});
+          if (!replay.ok || replay.headers.get('x-aporia-request-id')!==id) {await replay.body?.cancel(); throw error;}
+          result=await readRecoveredStream(replay);
+          onEvent?.({type:'response.text.reconciled',content:result.message.content});
+        }
+      }
       await finishRoleRequest(budgetTicket, result.usage);
+      prefixComparison?.commit();
       onEvent?.({ type: "response.attempt.completed", attempt, durationMs: performance.now() - started,
-        status: "completed", usage: result.usage, finishReason: result.finishReason });
+        status: "completed", usage: result.usage, finishReason: result.finishReason,
+        ...(prefixComparison ? { cachePrefix: prefixComparison.report } : {}) });
       attemptUsage = mergeTokenUsage(attemptUsage, result.usage);
       const completed = { ...result, attemptUsage };
       await rememberCloudResult(identity, completed);
       if (provider.kind === "aporia-cloud") await observeCloudQuota(completed.cloudQuotaSnapshot, onEvent);
       return completed;
     } catch (error) {
+      if (prepared?.newDispatch && attempt === 1 && error.cloudPreDispatchAuthRejected)
+        await rememberCloudAuthRejection(identity);
       await finishRoleRequest(budgetTicket, error.usage);
       if (provider.kind === "aporia-cloud") await observeCloudQuota(error.cloudQuotaSnapshot, onEvent);
       attemptUsage = mergeTokenUsage(attemptUsage, error.usage);
       error.attemptUsage = attemptUsage;
       error.category = providerErrorCategory(error);
-      if (provider.kind === 'chatgpt-personal') Object.assign(error, { retryable: false, noAutomaticRetry: true, safeToRepair: false });
+      const transportCode = error.category === "transport" ? transportCauseCode(error) : null;
+      const reconnect = personal && error.requestNeverConnected === true && PRECONNECT_CODES.has(transportCode) &&
+        !error.noAutomaticRetry && !error.partialMessage && !error.usage && !(Number(error.status) > 0);
+      if (personal) {
+        // The retry below belongs to this inference request only. Outer task
+        // recovery and final-reply fallback must not replay personal inference.
+        Object.assign(error, { retryable: false, noAutomaticRetry: true, safeToRepair: false });
+        if (transportCode && !error.code) error.code = transportCode;
+      }
       onEvent?.({ type: "response.attempt.completed", attempt, durationMs: performance.now() - started,
-        status: "failed", category: error.category, usage: error.usage || null });
+        status: "failed", category: error.category, usage: error.usage || null,
+        ...(prefixComparison ? { cachePrefix: prefixComparison.report } : {}),
+        ...(transportCode ? { transportCode, requestNeverConnected: error.requestNeverConnected === true } : {}),
+        ...(provider.kind === 'aporia-cloud' && error.category === 'authorization' ? {
+          authStage: error.cloudPreDispatchAuthRejected ? 'before-dispatch'
+            : /^DESKTOP_ACCOUNT_(SIGNED_OUT|CHANGED)$/.test(error.code) ? 'desktop-session' : 'unconfirmed',
+          ...(error.cloudAuthRecovery?.refresh ? { authRefresh: error.cloudAuthRecovery.refresh } : {}),
+          ...(error.cloudAuthRecovery?.replayed ? { authReplayAttempted: true } : {}),
+          ...(Number.isInteger(error.status) ? { httpStatus: error.status } : {}),
+        } : {}) });
       const maxAttempts = Math.min(attemptLimit, isProviderTimeoutError(error)
         ? PROVIDER_TIMEOUT_MAX_ATTEMPTS
         : PROVIDER_MAX_ATTEMPTS);
       if (
         signal?.aborted ||
-        (runtimeRunControl() && isTemporaryNetworkError(error)) ||
-        !error?.retryable ||
-        ["quota", "authorization", "context", "request-size", "output-limit", "tool-protocol"].includes(error.category) ||
-        attempt >= maxAttempts
+        attempt >= maxAttempts ||
+        (personal ? !reconnect : (runtimeRunControl() && isTemporaryNetworkError(error)) ||
+          !error?.retryable ||
+          ["quota", "authorization", "context", "request-size", "output-limit", "tool-protocol"].includes(error.category))
       ) {
         throw error;
       }
@@ -279,7 +425,7 @@ export async function callModelProvider({
         attempt: attempt + 1,
         maxAttempts,
         delayMs,
-        reason: error.message,
+        reason: reconnect ? `连接尚未建立（${transportCode}），正在重连。` : error.message,
         provider: provider.name,
       });
       try { await waitForAbortableDelay(delayMs, signal); }
@@ -296,6 +442,7 @@ export function createOpenAICompatibleProvider({
   model,
   onEvent,
 }) {
+  const responsesPrefixTracker = config.kind === 'chatgpt-personal' ? createResponsesPrefixTracker() : null;
   return Object.freeze({
     id: config.id,
     kind: config.kind,
@@ -318,6 +465,7 @@ export function createOpenAICompatibleProvider({
         signal,
         requestTrace,
         maxAttempts,
+        responsesPrefixTracker,
         onEvent:
           typeof onStreamEvent === "function"
             ? onStreamEvent
@@ -348,6 +496,9 @@ export async function callModelProviderOnce({
   onEvent,
   cloudTrace,
   recoveryOptions = {},
+  replay,
+  cloudAuthRecoveryAttempt = false,
+  observePrefixWire,
 }) {
   throwIfAborted(signal);
   // All callers, including subagents and side chat, share this last boundary.
@@ -355,7 +506,7 @@ export async function callModelProviderOnce({
   const wire = compileProviderWire(provider, body);
   // Count actual dispatch attempts (including retries), never a replayed
   // durable result. Parallel children inherit the same AsyncLocalStorage state.
-  consumeLocalControlModelCall({ provider, body });
+  if (!replay) consumeLocalControlModelCall({ provider, body });
   const diagnostic = beginModelResponseDiagnostic({ protocol: wire.protocol, modelId: body.model,
     trace: { ...runtimeRequestTrace(), ...cloudTrace } });
   const nativeProtocol = ["responses", "anthropic-messages"].includes(wire.protocol);
@@ -364,6 +515,7 @@ export async function callModelProviderOnce({
   const handleAbort = () => controller.abort();
   signal?.addEventListener("abort", handleAbort, { once: true });
   let receivedStreamBytes = false;
+  let receivedHeaders = false;
   let observedUsage = null;
   let receivedContent = "";
   let requestId = cloudTrace?.serverRequestId;
@@ -400,20 +552,28 @@ export async function callModelProviderOnce({
   onEvent?.({ type: 'response.progress', ...progress.waiting() });
 
   try {
-    const response = await fetchProviderResponse(provider, {
+    // Observe the exact provider wire shape, not the intermediate messages.
+    // This is local-only and cannot block inference or add any request fields.
+    if (!replay && observePrefixWire) {
+      try { observePrefixWire(wire); } catch { /* diagnostic only */ }
+    }
+    const response = replay || await fetchProviderResponse(provider, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        ...(provider.kind === "aporia-cloud" && process.env.APORIA_CLOUD_OUTPUT_WINDOW === 'memory-120s' ? {'x-aporia-output-window':'memory-120s'} : {}),
         ...wire.headers,
         ...(provider.kind === "aporia-cloud" ? cloudTraceHeaders(cloudTrace || { ...runtimeRequestTrace(), logicalRequestId: randomUUID(), clientRequestId: randomUUID() }) : {}),
       },
       body: JSON.stringify(wire.body),
       signal: controller.signal,
-      ...(provider.kind === "aporia-cloud" ? { onCloudQueue: (queue) => {
+      ...(provider.kind === "aporia-cloud" ? { cloudAuthRecoveryAttempt,
+        onCloudAuthState: state => onEvent?.({ type: 'response.cloud.auth', ...state }), onCloudQueue: (queue) => {
         recovery.setQueued(queue.state === 'queued');
         onEvent?.({ type: `response.cloud.${queue.state}`, ...queue });
       } } : {}),
     }, wire, diagnostic);
+    receivedHeaders = true;
 
     if (provider.kind === "aporia-cloud") {
       requestId = response.headers.get('x-aporia-request-id');
@@ -422,7 +582,16 @@ export async function callModelProviderOnce({
     }
     if (!response.ok) {
       const payload = await response.json().catch(() => null);
-      throw responseError(provider, payload, response.status, response.headers);
+      const error = responseError(provider, payload, response.status, response.headers);
+      if (provider.kind === 'aporia-cloud' && error.status === 401) {
+        error.cloudAuthRecovery = cloudAuthRecoveryFor(response);
+        if (error.cloudAuthRecovery?.refresh === 'ready') error.message = error.cloudAuthRecovery.replayed
+          ? 'Aporia Cloud 刷新凭证后仍拒绝了请求，未继续重发。' : 'Aporia Cloud 已刷新登录凭证，但还需要核对原模型请求。';
+      }
+      if ((error.retryWithNewCloudRequest || error.cloudAuthRecovery?.refresh === 'ready' || error.code === 'REQUEST_ALREADY_EXISTS') && requestIdentity && !requestId && error.cloudRequestId) {
+        await rememberCloudReceipt(requestIdentity, error.cloudRequestId);
+      }
+      throw error;
     }
     if (!response.body) {
       throw new Error(
@@ -516,6 +685,15 @@ export async function callModelProviderOnce({
       for (const toolCall of delta.tool_calls || []) appendToolCallDelta(toolCalls, toolCall);
     };
 
+    let candidateSaved = false;
+    const checkpointCandidate = async () => {
+      if (!candidateSaved && requestIdentity && provider.kind === "aporia-cloud" && finishReason) {
+        await saveCloudCandidate(requestIdentity, requestId, { content,
+          ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
+          ...(toolCalls.length ? { tool_calls: toolCalls.filter(Boolean) } : {}) }, finishReason, usage);
+        candidateSaved = Boolean(requestIdentity.draft);
+      }
+    };
     for await (const chunk of response.body) {
       throwIfAborted(signal);
       if (chunk?.byteLength) receivedStreamBytes = true;
@@ -531,9 +709,11 @@ export async function callModelProviderOnce({
       for (const line of lines) {
         processLine(line);
       }
+      if (!sawDone && finishReason) await checkpointCandidate();
     }
     buffer += decoder.decode();
     if (buffer.trim()) processLine(buffer);
+    if (!sawDone && finishReason) await checkpointCandidate();
     const failIncomplete = (code) => {
       const error = createProviderError(provider, code, 0);
       error.retryable = false;
@@ -554,6 +734,12 @@ export async function callModelProviderOnce({
           error.cloudQuota = { temporary: false, reason: cloudBilling.admission.limitReason, truncated: true };
         }
       error.partialToolCalls = toolCalls.some(Boolean);
+      // Persist only structural progress, never execute/retain malformed arguments
+      // as tool calls or treat differing call IDs as progress.
+      error.toolProtocolProgress = { completeArguments: toolCalls.filter(Boolean).filter(call => {
+        try { const value = JSON.parse(call.function?.arguments || '{}'); return value && typeof value === 'object' && !Array.isArray(value); }
+        catch { return false; }
+      }).length };
       error.partialMessage = { content, ...(reasoningContent ? { reasoning_content: reasoningContent } : {}), ...(nativeState ? { aporiaNative: nativeState } : {}) };
       onEvent?.({ type: "response.incomplete", code, finishReason, usage });
       throw error;
@@ -597,6 +783,25 @@ export async function callModelProviderOnce({
       usage,
     };
   } catch (error) {
+    // EOF or socket reset after the last content frame: reconcile locally
+    // before the outer loop can offer a retry. This GET never submits inference.
+    if (!replay && !signal?.aborted && !controller.signal.aborted && requestIdentity?.draft && requestId &&
+        (error.code === "PROVIDER_STREAM_INCOMPLETE" || error instanceof TypeError || error.code === "ECONNRESET")) {
+      const deadline = AbortSignal.timeout(5000);
+      const readSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      for (const wait of [0, 150, 450]) {
+        try {
+          if (wait) await waitForAbortableDelay(wait, readSignal);
+          const res = await provider.authenticatedFetch('/v1/requests/' + encodeURIComponent(requestId), {method:'GET',signal:readSignal});
+          if (!res.ok) { await res.body?.cancel(); break; }
+          const payload = await res.json();
+          const recovered = await restoreCloudCandidate(requestIdentity, payload.request || payload);
+          if (recovered) { diagnosticOutcome = "completed"; return recovered; }
+          if ((payload.request || payload).completedAt) break;
+        } catch { break; }
+      }
+      error.retryable = false; error.noAutomaticRetry = true;
+    }
     if (recoveryFailure) throw recoveryFailure;
     if (safeRetry) throw Object.assign(new Error('Original request was confirmed not dispatched; safe recovery requested.'), {
       code: 'MODEL_RESPONSE_SAFE_RETRY', retryable: false, safeToRepair: true, cloudRequestId: safeRetry.requestId,
@@ -629,6 +834,8 @@ export async function callModelProviderOnce({
     }
     if (error instanceof TypeError) {
       error.retryable = !receivedStreamBytes;
+      error.requestNeverConnected = !receivedHeaders && !replay && !receivedStreamBytes && !observedModelData &&
+        PRECONNECT_CODES.has(transportCauseCode(error));
     }
     throw error;
   } finally {

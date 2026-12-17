@@ -14,6 +14,8 @@ const archive = join(output, "win-unpacked/resources/app.asar");
 const packagedFile = (file) => extractFile(archive, normalize(file));
 const packaged = JSON.parse(extractFile(archive, "package.json"));
 assert.equal(packaged.version, version);
+assert.equal(packaged.name, "aporiax-local");
+assert.equal(packaged.productName, "AporiaX Local");
 assert.equal(packaged.main, pkg.main);
 const hash = (data, algorithm = "sha256", encoding = "hex") => createHash(algorithm).update(data).digest(encoding);
 async function files(root) {
@@ -25,7 +27,7 @@ async function files(root) {
   }
   return result;
 }
-const sources = [...await files("electron"), ...await files("shared"), ...await files("dist"), "build/icon.ico", "build/icon-dark.ico", "LICENSE", "docs/LOCAL_CONTROL.md", `docs/RELEASE_NOTES_v${version}.md`];
+const sources = [...await files("electron"), ...await files("shared"), ...await files("dist"), "build/icon.ico", "build/icon-dark.ico", "LICENSE", "docs/LOCAL_CONTROL.md"];
 try { await stat("config/cloud-endpoints.json"); sources.push("config/cloud-endpoints.json"); } catch (error) { if (error.code !== "ENOENT") throw error; }
 for (const file of sources) assert.equal(hash(packagedFile(file)), hash(await readFile(file)), `Stale/missing packaged source: ${file}`);
 assert.equal(hash(await readFile(join(output, "win-unpacked/resources/control-bridge.cjs"))),
@@ -51,7 +53,7 @@ for (const path of natives) {
   assert.equal(statFile(archive, normalize(path)).unpacked, true, `Native PTY binary not unpacked: ${path}`);
   assert.ok((await stat(archive + ".unpacked/" + path)).size > 0);
 }
-for (const name of [".env", "aporiax-providers.json", "deepseek-credentials.json", "aporiax-tasks.json", "aporiax-mobile", ".tmp", "tests"]) {
+for (const name of [".env", "aporiax-providers.json", "deepseek-credentials.json", "aporiax-tasks.json", "aporiax-mobile", ".tmp", "tests", "electron/account", "electron/community", "electron/personal-chatgpt", "config/cloud-endpoints.json", "electron/app-update.js"]) {
   assert.ok(!entries.some((path) => path === name || path.startsWith(name + "/")), `Unexpected private/development artifact: ${name}`);
 }
 const channel = version.includes("-") ? version.split("-")[1].split(".")[0] : "latest";

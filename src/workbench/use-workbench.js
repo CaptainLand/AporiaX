@@ -1,17 +1,16 @@
-import { createContext, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { classifyLink, toWorkspaceRelativePath } from "../../electron/link-target.js";
 import { isPreviewableWorkbenchPath } from "../../electron/workbench/preview-path.js";
 import { disposeTerminalSession, reconcileTerminalSessions, requestTerminalFocus } from "./terminal-session.js";
+import { filterCreativePluginTabs, isCreativePluginEnabled } from "../state/creative-plugins.js";
 import {
   closeTab,
   draftKey,
   drafts,
   dropMissingSessionTabs,
   loadLayout,
-  normalizeLayout,
   openTab,
   moveTab,
-  persistableLayout,
   sameScope,
   saveLayout,
   scopeKey,
@@ -23,12 +22,14 @@ import {
 export const WorkbenchContext = createContext(null);
 export const useWorkbenchContext = () => useContext(WorkbenchContext);
 
-export function useWorkbench(task) {
+export function useWorkbench(task, creativePlugins) {
   const key = scopeKey(task);
   const keyRef = useRef(key);
   const resourcesRef = useRef({});
   const layoutGen = useRef(0);
-  const [layout, setLayout] = useState(() => loadLayout(key));
+  const [storedLayout, setLayout] = useState(() => loadLayout(key));
+  const layout = useMemo(() => filterCreativePluginTabs(storedLayout, creativePlugins), [storedLayout, creativePlugins]);
+  const isViewEnabled = kind => isCreativePluginEnabled(creativePlugins, kind);
   const [resources, setResources] = useState({});
   const [error, setError] = useState("");
   const [covered, setCovered] = useState(false);
@@ -61,7 +62,8 @@ export function useWorkbench(task) {
     } catch {
       setError("布局无法保存：本地存储已满。");
     }
-  }, [key, layout]);
+    if (layout !== storedLayout) setLayout(current => filterCreativePluginTabs(current, creativePlugins));
+  }, [key, layout, storedLayout, creativePlugins]);
 
   useEffect(() => {
     let disposed = false;
@@ -73,7 +75,8 @@ export function useWorkbench(task) {
         resource.kind === "browser" &&
         resource.owner === "agent" &&
         previous?.owner !== "agent";
-      const presented = resource.present === true && previous?.present !== true;
+      const presented = resource.present === true &&
+        (previous?.present !== true || resource.presentationId !== previous.presentationId);
       if (resource.kind === "file") {
         if (presented) {
           const path = toWorkspaceRelativePath(task.workspacePath, resource.path);
@@ -148,13 +151,14 @@ export function useWorkbench(task) {
   }, [key]);
 
   const open = (kind, value = {}) => {
+    if (!isViewEnabled(kind)) return;
     setLayout((current) =>
       openTab(current, {
         id: value.id || kind,
         kind,
         title:
           value.title ||
-          ({ route: "Route", workspace: "Workspace", understanding: "Understanding", sidechat: "临时聊天", teamchat: "团队消息", git: "Git" }[kind]) ||
+          ({ route: "Route", workspace: "Workspace", understanding: "Understanding", sidechat: "临时聊天", git: "Git" }[kind]) ||
           kind,
         ...value,
       }),
@@ -229,6 +233,7 @@ export function useWorkbench(task) {
     task,
     key,
     layout,
+    isViewEnabled,
     resources,
     error,
     setError,
@@ -275,12 +280,7 @@ export function useWorkbench(task) {
     expand: () => setLayout((current) => ({ ...current, open: true })),
     follow: (value) => setLayout((current) => setFollow(current, value)),
     restoreSize: () =>
-      setLayout((current) =>
-        normalizeLayout({
-          ...persistableLayout(current),
-          width: DEFAULT_WIDTH,
-        }),
-      ),
+      setLayout((current) => ({ ...current, width: DEFAULT_WIDTH, widthMode: "default" })),
     async openHref(href, source = {}) {
       // A delayed click from another task must not resolve against this task.
       if (source.workspacePath && source.workspacePath !== task.workspacePath) return false;

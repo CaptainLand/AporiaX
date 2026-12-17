@@ -41,6 +41,7 @@ function publicRecord(record, currentTime) {
     agentId: record.agentId || null,
     callId: record.callId || null,
     tool: record.tool || null,
+    ...(record.historyReadCount != null ? { historyReadCount: record.historyReadCount } : {}),
     phase: record.phase || null,
     capability: record.capability || null,
     status: record.status,
@@ -91,6 +92,11 @@ export function createWitnessMonitor({
   let plan = null;
   let pauseReasons = [];
   let pauseStartedAt = null;
+  const recoveryState = {
+    networkWait: { active: false, offline: false, attempts: 0, nextRetryAt: null },
+    requestRecovery: { active: false, attempts: 0, lastCategory: null, state: null },
+    taskAutoRetry: { active: false, attempt: 0, limit: null },
+  };
 
   const trimRecords = () => {
     while (records.length > MAX_RECORDS) {
@@ -159,6 +165,9 @@ export function createWitnessMonitor({
     record.error = clipped(event?.error, 1200);
     record.exitCode = Number.isInteger(event?.exitCode) ? event.exitCode : null;
     record.detail = recordDetail(event) || record.detail;
+    if (record.tool === 'read_delegation_context' && Number.isSafeInteger(event?.historyReadCount)) {
+      record.historyReadCount = event.historyReadCount;
+    }
     record.path = clipped(event?.path, 320) || record.path;
     record.command = clipped(event?.command, 700) || record.command;
     record.phase = event?.phase || record.phase || null;
@@ -166,11 +175,33 @@ export function createWitnessMonitor({
     return record;
   };
 
+  const closeNetworkWait = timestamp => {
+    recoveryState.networkWait.active = false;
+    recoveryState.networkWait.nextRetryAt = null;
+    for (const record of records) if (record.eventType === "response.network.waiting" && record.status === "waiting")
+      finishRecord(record.key, { timestamp });
+  };
   const closeThinkingRecords = (timestamp) => {
     for (const record of records) {
       if (record.kind !== "thinking" || record.status !== "running") continue;
       record.status = "completed";
       record.completedAt = isoTime(timestamp);
+    }
+  };
+
+  const clearRequestRecovery = (agentId, timestamp) => {
+    const scope = agentId || null;
+    for (const record of records) {
+      if (record.agentId !== scope || !record.modelRecovery) continue;
+      delete record.modelRecovery;
+      if (record.kind !== 'agent' && record.status === 'waiting') {
+        record.status = 'completed'; record.completedAt = isoTime(timestamp);
+      }
+    }
+    // Recovery keys alias request/agent records. A new request must not keep
+    // referring to the completed request's waiting record.
+    for (const [key, record] of recordIndex) {
+      if (key.startsWith('model-recovery:') && record.agentId === scope) recordIndex.delete(key);
     }
   };
 
@@ -235,6 +266,11 @@ export function createWitnessMonitor({
       agents: [...agents.values()].map((agent) => ({ ...agent })),
       agentActivity: agentActivity.snapshot(),
       alerts: alerts.map((alert) => ({ ...alert })),
+      recovery: {
+        networkWait: { ...(control?.snapshot?.().networkWait || recoveryState.networkWait) },
+        requestRecovery: { ...recoveryState.requestRecovery },
+        taskAutoRetry: { ...recoveryState.taskAutoRetry },
+      },
       plan,
       counters: {
         completedActions,
@@ -250,11 +286,12 @@ export function createWitnessMonitor({
     };
   };
 
-  const publish = (reason) => {
+  const publish = (reason, elapsedOnly = false) => {
     if (disposed) return;
     revision += 1;
     emit?.({
       type: "witness.updated",
+      ...(elapsedOnly ? { elapsedOnly: true } : {}),
       reason,
       witness: snapshot(),
     });
@@ -267,25 +304,41 @@ export function createWitnessMonitor({
     let meaningful = true;
 
     switch (event.type) {
+      case 'subagent.resource.warning': {
+        addRecord({ key: `resource-warning:${event.agentId || 'main'}:${recordCounter + 1}`, timestamp,
+          kind: 'warning', status: 'completed', eventType: event.type, actor: 'subagent',
+          agentId: event.agentId, role: event.role,
+          detail: clipped(event.detail || (event.warnings || []).join('; ')) });
+        break;
+      }
       case 'response.recovery.status':
       case 'subagent.response.recovery.status': {
-        const key = `model-recovery:${event.responseId || event.agentId || 'main'}`;
+        if (event.agentId && agents.get(event.agentId)?.status !== 'running') return;
+        if (!event.agentId) {
+          recoveryState.requestRecovery = {
+            active: event.state !== 'receiving',
+            attempts: Math.max(recoveryState.requestRecovery.attempts, Number(event.attempt) || 0),
+            lastCategory: 'model-response',
+            state: event.state || null,
+          };
+        }
+        const key = `model-recovery:${event.agentId || 'main'}:${event.responseId || ''}`;
         const existing = recordIndex.get(key);
         if (event.state === 'receiving') {
-          if (existing?.kind === 'thinking') {
+          if (existing?.kind === 'thinking' || existing?.kind === 'agent') {
             delete existing.modelRecovery;
             existing.status = 'running'; existing.lastActivityAt = isoTime(timestamp);
-            addRecord({ key: key + ':resumed', timestamp, kind: 'checkpoint', status: 'completed', eventType: 'response.recovery.resumed' });
+            addRecord({ key: key + ':resumed', timestamp, kind: 'checkpoint', status: 'completed', eventType: 'response.recovery.resumed', agentId: event.agentId, role: event.role });
           } else if (existing) { finishRecord(key, { ...event, type: 'response.recovery.resumed', detail: '' }); delete existing.modelRecovery; }
           return publish('response.recovery.resumed');
         }
-        const record = existing || [...records].reverse().find(item => item.kind === 'thinking' && item.status === 'running' &&
+        const record = existing || (event.agentId ? recordIndex.get(`agent:${event.agentId}`) : null) || [...records].reverse().find(item => item.kind === 'thinking' && item.status === 'running' &&
           (event.agentId ? item.agentId === event.agentId : !item.agentId)) || addRecord({ key, timestamp, kind: 'checkpoint', status: 'waiting',
           eventType: 'response.recovery.status', actor: event.agentId ? 'subagent' : 'main', agentId: event.agentId, role: event.role });
         recordIndex.set(key, record);
         record.modelRecovery = { state: event.state === 'checking' ? 'checking' : 'waiting',
           attempt: Math.min(3, Math.max(0, Number(event.attempt) || 0)), connection: event.connection === 'closed' ? 'closed' : 'open' };
-        record.status = record.kind === 'thinking' && event.connection !== 'closed' ? 'running' : 'waiting';
+        record.status = ['thinking', 'agent'].includes(record.kind) && event.connection !== 'closed' ? 'running' : 'waiting';
         record.completedAt = null; record.lastActivityAt = isoTime(timestamp);
         return publish('response.recovery.status');
       }
@@ -295,8 +348,8 @@ export function createWitnessMonitor({
         const key = daily ? 'quota-low:daily' : 'quota-low:weekly';
         if (!recordIndex.has(key)) addRecord({ key, timestamp, kind: 'warning', status: 'completed',
           eventType: daily ? 'response.quota.low.daily' : 'response.quota.low.weekly',
-          detail: daily ? '全站今日已结算剩余额度不超过 5%，本轮开始收尾：保存已有进度，不再启动新子任务。'
-            : '个人周额度不超过 5%，本轮开始收尾：保存已有进度，不再启动新子任务。' });
+          detail: daily ? '全站今日剩余额度不超过 5%，任务继续。'
+            : '个人周额度不超过 5%，任务继续。' });
         break;
       }
       case "response.cloud.queued":
@@ -313,22 +366,52 @@ export function createWitnessMonitor({
         if (!event.agentId) addRecord({ key: `thinking:${recordCounter + 1}`, timestamp, kind: "thinking", eventType: "response.reset", status: "running" });
         break;
       }
+      case 'response.cloud.auth':
+      case 'subagent.response.cloud.auth': {
+        if (!['refreshing', 'reconciling', 'retrying', 'recovered', 'pending', 'failed'].includes(event.stage)) break;
+        const blocked = ['pending', 'failed'].includes(event.stage);
+        const authStatus = blocked ? 'blocked' : event.stage === 'recovered' ? 'completed' : 'waiting';
+        const key = `cloud-auth:${event.agentId || 'main'}`;
+        const eventType = `response.cloud.auth.${event.stage}`;
+        const prior = recordIndex.get(key);
+        if (prior?.status === 'waiting' && event.stage !== 'refreshing') {
+          prior.eventType = eventType;
+          prior.status = authStatus;
+          prior.kind = blocked ? 'warning' : 'checkpoint';
+          prior.lastActivityAt = isoTime(timestamp);
+          prior.completedAt = authStatus === 'waiting' ? null : isoTime(timestamp);
+        } else {
+          if (prior?.status === 'waiting') finishRecord(key, { type: 'response.cloud.auth.pending',
+            status: 'blocked', timestamp: isoTime(timestamp) });
+          addRecord({ key, timestamp, kind: blocked ? 'warning' : 'checkpoint', status: authStatus,
+            eventType, actor: event.agentId ? 'subagent' : 'main', agentId: event.agentId, role: event.role });
+        }
+        break;
+      }
       case "response.attempt.completed":
       case "subagent.response.attempt.completed": {
+        if (!event.agentId) recoveryState.requestRecovery.active = false;
+        const auth = recordIndex.get(`cloud-auth:${event.agentId || 'main'}`);
+        if (auth?.status === 'waiting') {
+          auth.kind = 'warning';
+          finishRecord(auth.key, { ...event, type: 'response.cloud.auth.pending', status: 'blocked' });
+        }
         const record = recordIndex.get(`cloud-queue:${event.agentId || 'main'}`);
         if (record?.status === "waiting") finishRecord(record.key, { ...event, type: "response.cloud.queue-ended" }, event.status === "completed");
         break;
       }
-      case 'response.progress': {
-        const record = [...records].reverse().find(item => item.kind === 'thinking' && item.status === 'running');
-        if (record && ['waiting', 'receiving', 'tool-arguments', 'text'].includes(event.stage)) {
+      case 'response.progress':
+      case 'subagent.response.progress': {
+        const record = event.agentId ? recordIndex.get(`agent:${event.agentId}`)
+          : [...records].reverse().find(item => item.kind === 'thinking' && item.status === 'running' && !item.agentId);
+        if (record && ['running', 'waiting'].includes(record.status) && ['waiting', 'receiving', 'tool-arguments', 'text'].includes(event.stage)) {
           const previous = record.modelProgress;
           record.modelProgress = { stage: event.stage, generatedChars: Math.max(0, Number(event.generatedChars) || 0), toolName: /^[a-zA-Z_][a-zA-Z0-9_.:-]{0,119}$/.test(event.toolName || '') ? event.toolName : '', elapsedMs: Math.max(0, Number(event.elapsedMs) || 0) };
-          for (const key of ['inputTokens', 'outputTokens']) record.modelProgress[key] = Number.isSafeInteger(event[key]) && event[key] >= 0 ? event[key] : null;
+          for (const key of ['inputTokens', 'uncachedInputTokens', 'outputTokens']) record.modelProgress[key] = Number.isSafeInteger(event[key]) && event[key] >= 0 ? event[key] : null;
           record.modelProgress.inputTokensEstimated = event.inputTokensEstimated !== false;
           record.modelProgress.outputTokensEstimated = event.outputTokensEstimated !== false;
           record.lastActivityAt = isoTime(timestamp);
-          if (!previous || previous.stage !== event.stage || previous.inputTokensEstimated !== record.modelProgress.inputTokensEstimated || previous.outputTokensEstimated !== record.modelProgress.outputTokensEstimated || timestamp - (record.progressPublishedAt || 0) >= 500) {
+          if (!previous || previous.stage !== event.stage || previous.uncachedInputTokens !== record.modelProgress.uncachedInputTokens || previous.inputTokensEstimated !== record.modelProgress.inputTokensEstimated || previous.outputTokensEstimated !== record.modelProgress.outputTokensEstimated || timestamp - (record.progressPublishedAt || 0) >= 500) {
             record.progressPublishedAt = timestamp; publish('response.progress');
           }
         }
@@ -350,20 +433,69 @@ export function createWitnessMonitor({
       case 'agent_budget.planned':
       case 'agent_budget.escalated':
         break;
+      case "response.suspended": {
+        if (event.kind === "network-wait") {
+          recoveryState.networkWait = {
+            active: true,
+            offline: Boolean(event.offline),
+            attempts: Number(event.attempts) || recoveryState.networkWait.attempts + 1,
+            nextRetryAt: event.nextRetryAt || null,
+          };
+          addRecord({
+            key: `network-wait:${recoveryState.networkWait.attempts}`,
+            timestamp,
+            kind: "status",
+            eventType: "response.network.waiting",
+            status: "waiting",
+            detail: recoveryState.networkWait.offline
+              ? `等待网络连接恢复（第 ${recoveryState.networkWait.attempts} 次等待，不消耗任务自动重试次数）`
+              : `等待网络重连（第 ${recoveryState.networkWait.attempts} 次${recoveryState.networkWait.nextRetryAt ? `，预计 ${recoveryState.networkWait.nextRetryAt} 重试` : ""}，不消耗任务自动重试次数）`,
+          });
+        }
+        break;
+      }
+      case "response.recovery": {
+        const attempts = (Number(event.compactions) || 0) + (Number(event.corrections) || 0);
+        recoveryState.requestRecovery = {
+          active: true,
+          attempts: Math.max(recoveryState.requestRecovery.attempts + 1, attempts),
+          lastCategory: event.category || null,
+          state: "retrying",
+        };
+        addRecord({
+          key: `request-recovery:${recordCounter + 1}`,
+          timestamp,
+          kind: "checkpoint",
+          eventType: "response.recovery",
+          status: "completed",
+          detail: `单次请求恢复（第 ${recoveryState.requestRecovery.attempts} 次 · ${event.category || "repair"}，不影响任务自动重试次数）`,
+        });
+        break;
+      }
       case "turn.started":
+        if (Number(event.automaticRetryAttempt) > 0) {
+          recoveryState.taskAutoRetry = {
+            active: true,
+            attempt: Number(event.automaticRetryAttempt),
+            limit: Number(event.automaticRetryLimit) || null,
+          };
+        }
         status = "running";
         phase = "preparing";
         addRecord({
           key: "turn:started",
           timestamp,
           kind: "status",
-          eventType: "turn.started",
+          eventType: event.continuing ? 'turn.continued' : 'turn.started',
           status: "completed",
         });
         break;
       case "response.reset":
+        closeNetworkWait(timestamp);
+        if (event.phase !== "bounded-recovery") recoveryState.requestRecovery.active = false;
         if (status === "waiting") status = "running";
         phase = event.phase === "self-check" ? "self-check" : "work";
+        clearRequestRecovery(null, timestamp);
         closeThinkingRecords(timestamp);
         addRecord({
           key: `thinking:${event.round || recordCounter + 1}`,
@@ -374,6 +506,16 @@ export function createWitnessMonitor({
           detail: event.phase || "work",
         });
         break;
+      case 'subagent.response.reset': {
+        if (agents.get(event.agentId)?.status !== 'running') return;
+        clearRequestRecovery(event.agentId, timestamp);
+        const record = recordIndex.get(`agent:${event.agentId}`);
+        if (record) {
+          delete record.modelProgress;
+          record.status = 'running'; record.completedAt = null; record.lastActivityAt = isoTime(timestamp);
+        }
+        break;
+      }
       case "plan.updated":
         plan = event.plan || null;
         addRecord({
@@ -543,6 +685,7 @@ export function createWitnessMonitor({
         }
         const finished = finishRecord(`agent:${event.agentId}`, event, success);
         if (finished) {
+          delete finished.modelRecovery;
           if (event.type === 'subagent.cancelled') finished.status = 'interrupted';
           if (event.status === 'budget_exhausted') finished.status = 'partial';
           finished.acceptance = event.acceptance || null;
@@ -562,6 +705,7 @@ export function createWitnessMonitor({
       }
       case "instructions.loaded":
       case "memory.updated":
+      case "context.model-switched":
       case "context.compacted":
         addRecord({
           key: `${event.type}:${timestamp}`,
@@ -571,6 +715,7 @@ export function createWitnessMonitor({
           actor: event.type === "memory.updated" ? "witness" : "main",
           status: "completed",
           detail:
+            event.modelName ||
             event.fact?.content ||
             event.files?.join(", ") ||
             `${event.compactedMessages || 0}`,
@@ -648,6 +793,15 @@ export function createWitnessMonitor({
           else addRecord({ key, timestamp, kind: "checkpoint", eventType: event.type, status: state, detail });
         }
         break;
+      case 'approval.mode.enabled':
+        addRecord({ key: 'approval:approve-all', timestamp, kind: 'status', eventType: event.type, status: 'completed' });
+        break;
+      case 'approval.skipped':
+        // The matching tool.completed event carries the reason and status.
+        if (event.callId && recordIndex.has(`tool:${event.agentId || 'main'}:${event.callId}`)) break;
+        addRecord({ key: `approval:skipped:${recordCounter + 1}`, timestamp, kind: 'warning', eventType: event.type,
+          status: 'blocked', detail: [event.tool, event.reason].filter(Boolean).join(' · ') });
+        break;
       case "approval.required":
         status = "waiting";
         addRecord({
@@ -673,6 +827,7 @@ export function createWitnessMonitor({
         });
         break;
       case "control.resumed":
+        closeNetworkWait(timestamp);
         status = "running";
         pauseReasons = [];
         if (pauseStartedAt != null) {
@@ -744,11 +899,16 @@ export function createWitnessMonitor({
     const active = records.filter((record) =>
       ["running", "waiting"].includes(record.status),
     );
+    let changed = false;
     for (const record of active) {
       const age = timestamp - Date.parse(record.startedAt);
       const idle = timestamp - Date.parse(record.lastActivityAt || record.startedAt);
-      if (age >= LONG_RUNNING_MS) record.longRunning = true;
+      if (age >= LONG_RUNNING_MS && !record.longRunning) {
+        record.longRunning = true;
+        changed = true;
+      }
       if (idle >= STALLED_MS && record.status !== "waiting" && record.kind !== 'thinking') {
+        changed ||= !alerts.some(alert => alert.code === `stalled:${record.id}`);
         addAlert({
           code: `stalled:${record.id}`,
           severity: "warning",
@@ -757,7 +917,7 @@ export function createWitnessMonitor({
         });
       }
     }
-    publish("heartbeat");
+    publish("heartbeat", !changed);
   };
 
   const interval =

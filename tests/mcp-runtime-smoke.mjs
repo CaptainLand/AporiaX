@@ -220,6 +220,12 @@ await runtime.call(
   },
 );
 assert.equal(approvals, 2);
+const {createFullAutoApproval} = await import('../electron/runtime/full-auto-approval.js');
+const unattended = createFullAutoApproval({approvalMode:'approve-all', requestApproval: () => assert.fail('No prompt')});
+assert.equal(runtime.isReadOnlyTool(readTool.name), true);
+await runtime.call(readTool.name, { id:'42' }, {requestApproval:unattended});
+await assert.rejects(runtime.call(deleteTool.name, { id:'42' }, {requestApproval:unattended}), {code:'APPROVE_ALL_SKIPPED'});
+assert.deepEqual(fakeClients.get('demo').calls.map(c=>c.name), ['read_item','delete_item','read_item']);
 
 const resource = await runtime.call("mcp_read_resource", {
   server: "demo",

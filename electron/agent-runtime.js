@@ -1,4 +1,5 @@
 import { runIsolatedBuilder } from "./runtime/delegated-builder.js";
+import { scopeRunMessages } from "./runtime/conversation.js";
 import { saveRuntimeContext } from "./runtime/durable-run.js";
 import { currentLocalControlPolicy, acquireLocalControlWorker, withLocalControlWorker } from "./control/policy.js";
 export * from "./agent-runtime-core.js";
@@ -38,6 +39,8 @@ import { HarnessScheduler } from "./harness/scheduler.js";
 import { scopesOverlap, normalizeBuilderScopes } from "./harness/scope-leases.js";
 import { createTaskGraph } from "./harness/task-graph.js";
 import { MAX_BUILDERS } from "./harness/builder-count.js";
+import { APPROVE_ALL_MODE } from '../shared/approval-modes.js';
+import { createFullAutoApproval } from './runtime/full-auto-approval.js';
 const MAX_PLANNER_RESULT_CHARS = 32_000;
 const FINAL_LIFECYCLE_EVENTS = new Set([
   "turn.started",
@@ -542,6 +545,7 @@ async function runOrchestratedHarness(options) {
     sharedBus?.emit({ ...payload, orchestration: true });
   };
   const witness = createAuditedWitness(forwardManual);
+  try {
   const emit = (event, { budgetEvent = true } = {}) => {
     const payload = {
       timestamp: event?.timestamp || new Date().toISOString(),
@@ -557,6 +561,8 @@ async function runOrchestratedHarness(options) {
     witness.observe(event);
     options.onEvent?.(event);
   };
+  const orchestrationApproval = options.approvalMode === APPROVE_ALL_MODE && !currentLocalControlPolicy() && !options.temporaryChat && !options.memberRole && (options.acceptanceScope ?? 'task') === 'task'
+    ? createFullAutoApproval({ approvalMode: APPROVE_ALL_MODE, requestApproval: options.requestApproval, emit }) : options.requestApproval;
 
   const priorAnswers = options.clarification?.ownerRunId === options.runId
     ? options.clarification.snapshot().filter(question => question.status === "answered") : [];
@@ -782,7 +788,7 @@ async function runOrchestratedHarness(options) {
                 const session = options.recoveryContext?.contexts?.[previousAgentId]?.session || {};
                 const integrated = await runIsolatedBuilder({
                   agentId, input: { ...node, role: "builder", scope: node.writeScopes }, session,
-                  workspaceRoot, signal: options.signal, requestApproval: options.requestApproval,
+                  workspaceRoot, signal: options.signal, requestApproval: orchestrationApproval,
                   emit: (event) => { if (!event.type.startsWith("subagent.")) orchestrationEvents.emit(event); },
                   onBuilderMerge: async (value) => { merged = value; },
                 }, async ({ workspaceRoot: childWorkspaceRoot, snapshotProvisional }) => {
@@ -1133,7 +1139,6 @@ async function runOrchestratedHarness(options) {
         });
     totalUsage = mergeTokenUsage(totalUsage, finalResult?.usage);
   } catch (error) {
-    witness.dispose();
     throw error;
   }
 
@@ -1174,6 +1179,10 @@ async function runOrchestratedHarness(options) {
           afterSnapshot &&
           !beforeSnapshot.truncated &&
           !afterSnapshot.truncated &&
+          (beforeSnapshot.skippedFiles || 0) === 0 &&
+          (afterSnapshot.skippedFiles || 0) === 0 &&
+          (finalResult?.anchor?.skippedFiles || 0) === 0 &&
+          finalResult?.anchor?.snapshotComplete !== false &&
           !snapshotWarning,
       ),
       warning:
@@ -1235,11 +1244,14 @@ async function runOrchestratedHarness(options) {
     { budgetEvent: false },
   );
   finalResult.witness = witness.snapshot();
-  witness.dispose();
   return finalResult;
+  } finally {
+    witness.dispose();
+  }
 }
 
 export async function runHarness(options = {}) {
+  options = { ...options, messages: scopeRunMessages(options.messages, options.recoveryContext?.runId) };
   if (currentLocalControlPolicy()?.permissionProfile === "read_only") options = { ...options, permission: "read-only", builderOrchestration: false };
   if (currentAgentBudget()) {
     return runOrchestratedHarness(options);

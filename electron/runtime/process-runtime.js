@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { createHostFallbackEnvironment } from "../sandbox-runtime.js";
 import { currentExecutionMode } from "../harness/agent-budget.js";
+import { markToolPreflightFailure } from './durable-run.js';
+import { taskPreviewOwner } from './task-preview-owner.js';
 
 const MAX_LOG_CHARS = 400_000;
 const MAX_INPUT_CHARS = 64_000;
@@ -67,7 +70,8 @@ function publicState(record) {
     startedAt: record.startedAt,
     finishedAt: record.finishedAt,
     requestedExecutionMode: record.requestedExecutionMode,
-    executionBackend: "host",
+    executionBackend: record.executionBackend,
+    ...(record.executionBackend === 'local-workspace' ? { writeback: false, projectCwd: record.projectCwd } : {}),
     cursor: record.baseOffset + record.output.length,
   };
 }
@@ -77,14 +81,13 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
 
   function recordFor(id) {
     const record = processes.get(String(id || ""));
-    if (!record) throw new Error("Unknown or expired managed process.");
+    if (!record) throw markToolPreflightFailure(new Error("Unknown or expired managed process."));
     return record;
   }
 
   const notify = (record) => { for (const wake of [...(record.waiters || [])]) wake(); };
 
-  function append(record, stream, chunk) {
-    const text = chunk.toString("utf8");
+  function append(record, stream, text) {
     if (!text) return;
     record.output += `[${stream}] ${text}`;
     if (record.output.length > MAX_LOG_CHARS) {
@@ -102,7 +105,8 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
   }
 
   const api = {
-    start({ command, cwd }) {
+    previewOwner: url => taskPreviewOwner(url, processes),
+    start({ command, cwd, snapshot = null, executionMode = null, projectCwd = cwd }) {
       const normalized = String(command || "").trim();
       if (!normalized || normalized.length > 2_000) {
         throw new Error("Persistent command must be between 1 and 2000 characters.");
@@ -111,15 +115,16 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
       if (activeCount >= MAX_PROCESSES) {
         throw new Error(`At most ${MAX_PROCESSES} persistent processes may run in one task.`);
       }
-      const requestedExecutionMode = currentExecutionMode() || "safe";
+      const requestedExecutionMode = currentExecutionMode() || executionMode || "direct";
       if (requestedExecutionMode === "isolated") {
         throw new Error(
           "Persistent terminal processes do not silently fall back to Host in Isolated mode. Use a bounded run_command or switch this task to Direct/Safe mode.",
         );
       }
+      if (requestedExecutionMode === 'safe' && !snapshot) throw new Error('Safe previews require a temporary workspace copy; no host fallback is allowed.');
       const shell = shellCommand(normalized);
       const child = spawn(shell.program, shell.args, {
-        cwd,
+        cwd: snapshot?.cwd || cwd,
         env: createHostFallbackEnvironment(process.env, "persistent-host"),
         shell: false,
         windowsVerbatimArguments: process.platform === "win32",
@@ -131,7 +136,9 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
         id: `proc_${randomUUID().replace(/-/g, "").slice(0, 16)}`,
         child,
         command: normalized,
-        cwd,
+        cwd: snapshot?.cwd || cwd,
+        projectCwd,
+        executionBackend: snapshot ? 'local-workspace' : 'host',
         status: "running",
         exitCode: null,
         signal: null,
@@ -143,11 +150,28 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
         waiters: new Set(),
       };
       processes.set(record.id, record);
-      child.stdout.on("data", (chunk) => append(record, "stdout", chunk));
-      child.stderr.on("data", (chunk) => append(record, "stderr", chunk));
+      const flushOutput = [];
+      for (const name of ["stdout", "stderr"]) {
+        const stream = child[name], decoder = new StringDecoder("utf8");
+        let flushed = false;
+        const flush = () => {
+          if (flushed) return;
+          flushed = true;
+          append(record, name, decoder.end());
+        };
+        flushOutput.push(flush);
+        stream.on("data", (chunk) => append(record, name, decoder.write(chunk)));
+        stream.once("end", flush);
+        stream.once("close", flush);
+        stream.on("error", (error) => {
+          flush();
+          append(record, `${name}-error`, `${error.message}\n`);
+        });
+      }
       child.stdin.on("error", (error) => append(record, "stdin-error", `${error.message}\n`));
       child.on("error", (error) => append(record, "error", `${error.message}\n`));
       child.on("close", (code, signal) => {
+        for (const flush of flushOutput) flush();
         record.status = "exited";
         record.exitCode = typeof code === "number" ? code : null;
         record.signal = signal || null;
@@ -155,6 +179,15 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
         disposeChildStreams(child);
         notify(record);
         emit({ type: "process.exited", ...publicState(record) });
+        const retired = [...processes.values()].filter(p => p.status === "exited" && !p.waiters?.size);
+        for (const prior of retired.slice(0, -4)) {
+          if (prior.output.length > 8192) {
+            prior.baseOffset += prior.output.length - 8192;
+            prior.output = prior.output.slice(-8192);
+          }
+        }
+        for (const prior of retired.slice(0, -32)) processes.delete(prior.id);
+        void snapshot?.close().catch(error => emit({ type: 'process.output', processId: record.id, stream: 'stderr', text: `Safe preview cleanup failed: ${error.message}` }));
       });
       emit({ type: "process.started", ...publicState(record) });
       return publicState(record);
@@ -213,6 +246,14 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
       });
     },
 
+    canAnswerPrompt({ process_id: id, data }) {
+      const record = processes.get(id);
+      if (record?.status !== 'running' || !record.child.stdin?.writable || typeof data !== 'string') return false;
+      // A single answer to a task-managed build/test, never a shell or a REPL.
+      return /^(?:(?:npm|pnpm|yarn)(?:\.cmd)?\s+(?:run\s+)?(?:test|dev|build|start)|(?:pytest|cargo test|go test))(?:\s+[\w./:-]+)*$/i.test(record.command)
+        && /^(?:y|yes|n|no|[0-9]{1,4})?\r?\n$/i.test(data);
+    },
+
     write({ processId, data, close = false }) {
       const record = recordFor(processId);
       if (record.status !== "running" || !record.child.stdin?.writable) {
@@ -238,6 +279,10 @@ export function createPersistentProcessManager({ emit = () => {} } = {}) {
       return publicState(record);
     },
 
+    forget(processId) {
+      const record = processes.get(processId);
+      if (record && record.status !== "running") processes.delete(processId);
+    },
     async closeAll() {
       await Promise.all([...processes.values()].map(async (record) => {
         if (record.status === "running" || record.status === "stopping") {

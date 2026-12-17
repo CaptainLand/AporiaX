@@ -10,6 +10,7 @@ import './route-activity.css';
 import { ProfessionalAgentPanel } from './ProfessionalAgentPanel.jsx';
 import { ACTIVITY_AGENT_ROLES, activityRecordStatus, routeAgentActivity } from './route-activity-model.js';
 import { agentName } from '../../shared/agent-identity.js';
+import { RouteTokenUsage } from './RouteTokenUsage.jsx';
 
 const LIVE_STATES = ['running', 'starting', 'waiting'];
 const HISTORY_PREVIEW = 3;
@@ -43,7 +44,7 @@ function AgentActivitySummary({ run }) {
   const labels = Object.fromEntries(ACTIVITY_AGENT_ROLES.map(role => [role, role === 'main' ? 'AporiaX' : agentName(role, language)]));
   return <section className="ra-agents" aria-label={tr('本轮 Agent 使用情况', 'Agent activity in this run')}>
     <div className="ra-agent-counts" title={tr('按实际启动次数统计，包含继续执行；模型请求轮数和心跳不重复计数。', 'Counts actual starts, including continuations; model rounds and heartbeats do not count.')}>
-      {ACTIVITY_AGENT_ROLES.map((role) => {
+      {ACTIVITY_AGENT_ROLES.filter(role => role === 'main' || role === 'subagent' || stats.roles[role]?.activations).map((role) => {
         const value = stats.roles[role]?.activations;
         return <span className={`ra-agent-count ${stats.roles[role]?.active ? 'active' : ''} ${value ? '' : 'empty'}`} data-agent-role={role} key={role}>
           <span>{labels[role]}</span><b>{value == null ? '—' : `${stats.legacy ? '≥' : ''}${value}`}</b><small>{tr('次', 'starts')}</small>
@@ -51,7 +52,7 @@ function AgentActivitySummary({ run }) {
       })}
     </div>
     <div className="ra-builder-capacity" data-testid="builder-capacity">
-      <span>{tr('搭匠并发', 'Forge concurrency')} <b>{stats.legacy ? '—' : stats.builder.running} / {stats.builder.limit ?? '—'}</b></span>
+      <span>{tr('写入并发', 'Concurrent writers')} <b>{stats.legacy ? '—' : stats.builder.running} / {stats.builder.limit ?? '—'}</b></span>
       {stats.builder.queued > 0 && <span>{tr('排队 {count}', '{count} queued', { count: stats.builder.queued })}</span>}
       {stats.builder.peak != null && <span>{tr('本轮峰值 {count}', 'Run peak {count}', { count: stats.builder.peak })}</span>}
     </div>
@@ -86,10 +87,15 @@ function RecordDetails({ record, now, canOpenFile, onOpenFile, openError, id }) 
   </div>;
 }
 
-export function RouteActivityView({ task, isRunning, approval, approvalResponding, onRespondApproval, onRevert, onSaveChanges, onNotice, onDialogChange, onContinueAgent }) {
+export function RouteActivityView({ task, isVisible = true, isRunning, approval, approvalResponding, onRespondApproval, onRevert, onSaveChanges, onNotice, onDialogChange, onContinueAgent }) {
   const { tr, language } = useI18n();
   const workbench = useWorkbenchContext();
-  const runs = useMemo(() => collectTaskRouteRuns(task), [task]);
+  const visibleTaskRef = useRef(task);
+  if (isVisible || visibleTaskRef.current?.id !== task?.id) {
+    visibleTaskRef.current = task;
+  }
+  const activeTask = visibleTaskRef.current;
+  const runs = useMemo(() => collectTaskRouteRuns(activeTask), [activeTask]);
   // null explicitly means follow the newest run. Picking history pins that run
   // even when another round starts; heartbeats never override user selection.
   const [pinnedRunId, setPinnedRunId] = useState(null);
@@ -142,7 +148,8 @@ export function RouteActivityView({ task, isRunning, approval, approvalRespondin
       deletions: changes.reduce((sum, change) => sum + (Number(change.deletions) || 0), 0),
     };
   }, [records, selectedRun, changes]);
-  const duration = overview.start == null ? null : Math.max(0, (live ? now : overview.end ?? now) - overview.start);
+  const duration = selectedRun?.witness?.continued && Number.isFinite(selectedRun.witness.elapsedMs)
+    ? selectedRun.witness.elapsedMs : overview.start == null ? null : Math.max(0, (live ? now : overview.end ?? now) - overview.start);
 
   useEffect(() => { setPinnedRunId(null); setExpandedId(null); setReview(null); setRunMenuOpen(false); setHistoryExpanded(false); historyJump.current = null; }, [task.id]);
   useEffect(() => { setLimit(40); setFollow(true); setExpandedId(null); setReview(null); setHistoryExpanded(false); setFilter('all'); historyJump.current = null; }, [selectedRun?.id]);
@@ -151,10 +158,11 @@ export function RouteActivityView({ task, isRunning, approval, approvalRespondin
     return () => { if (dialogOpen) onDialogChange?.(false); };
   }, [dialogOpen, onDialogChange]);
   useEffect(() => {
-    if ((!active.length && !live) || state === 'paused') return;
+    if (!isVisible || (!active.length && !live) || state === 'paused') return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [active.length, live, state]);
+  }, [isVisible, active.length, live, state]);
   useEffect(() => {
     if (!runMenuOpen) return;
     const close = (event) => { if (!runMenuRef.current?.contains(event.target)) setRunMenuOpen(false); };
@@ -274,13 +282,14 @@ export function RouteActivityView({ task, isRunning, approval, approvalRespondin
       </header>
 
       <section className="ra-overview" aria-label={tr('本轮概况', 'Run overview')}>
-        {routeRunLabel(selectedRun, language) && <div className="ra-stat ra-stat-state"><span>{tr('本轮状态', 'Run status')}</span><strong className="ra-state completed"><i className="ra-dot tone-done" aria-hidden="true" />{routeRunLabel(selectedRun, language)}</strong></div>}
+        {routeRunLabel(selectedRun, language) && <div className="ra-stat ra-stat-state"><span>{tr('本轮状态', 'Run status')}</span><strong className={`ra-state ${state}`}><i className={`ra-dot tone-${tone(state)}`} aria-hidden="true" />{routeRunLabel(selectedRun, language)}</strong></div>}
         <div className="ra-stat"><span><Clock3 size={13} aria-hidden="true" />{tr('用时', 'Duration')}</span><strong>{duration == null ? '—' : formatActivityElapsed(duration)}</strong></div>
         <div className="ra-stat"><span><Wrench size={13} aria-hidden="true" />{tr('工具调用', 'Tool calls')}</span><strong>{overview.tools}</strong></div>
         <button type="button" className={`ra-stat ${overview.attention ? 'is-attention' : ''}`} aria-label={tr('查看需关注记录', 'View attention records')} onClick={() => revealAttention()}><span><AlertTriangle size={13} aria-hidden="true" />{tr('需关注', 'Attention')}</span><strong>{overview.attention}</strong></button>
         <div className="ra-stat"><span><FileText size={13} aria-hidden="true" />{tr('文件修改', 'Files changed')}</span><strong>{changes.length}{changes.length > 0 && <small><em className="add">+{overview.additions}</em><em className="del">−{overview.deletions}</em></small>}</strong></div>
       </section>
 
+      {selectedRun && <RouteTokenUsage key={selectedRun.runId || selectedRun.id} run={selectedRun} taskId={task.id} live={live} />}
       {!selectedRun?.subagents?.length && <AgentActivitySummary run={selectedRun} />}
       <ProfessionalAgentPanel key={selectedRun?.id} run={selectedRun} taskId={task.id} active={isLatest && isRunning} onContinueAgent={onContinueAgent} />
       {!isLatest && <div className="ra-history-notice"><span>{tr('正在查看历史轮次，当前任务不受影响。', 'Viewing history. The current task is unaffected.')}</span><button type="button" onClick={() => chooseRun(runs.at(-1).id)}>{tr('回到最新一轮', 'Back to latest')}<ArrowRight size={13} /></button></div>}

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { waitForRuntimeResume } from "../runtime/durable-run.js";
 import { normalizeBuilderCount } from "./builder-count.js";
+import { DEFAULT_SUBAGENT_CONCURRENCY } from "../../shared/professional-roles.js";
 
 const budgetStorage = new AsyncLocalStorage();
 const EXECUTION_MODES = new Set(["direct", "safe", "isolated"]);
@@ -162,6 +163,7 @@ export function planAgentBudget(options = {}) {
     limits,
     // A UI Builder limit controls simultaneous work, not lifetime starts.
     builderConcurrency: builderCount,
+    subagentConcurrency: options.roleSettings?.maxActive ?? DEFAULT_SUBAGENT_CONCURRENCY,
     renewableBuilders: builderCount != null && options.agentBudget?.maxTotalSubagents == null && options.agentBudget?.roles?.builder == null,
     hardLimits: Object.freeze({
       ...Object.fromEntries(["maxTotalSubagents", "maxActiveSubagents"].filter((key) =>
@@ -209,6 +211,32 @@ export function bindAgentBudgetEvents(emit) {
   if (context && !context.forwardTelemetry) context.forwardTelemetry = emit;
 }
 
+// The model, not the prompt classifier, decides whether to delegate. Keep
+// explicit task limits even when subsequent plan/file events change profile.
+function sharedPoolLimit({ hardLimits, subagentConcurrency }) {
+  return Math.min(subagentConcurrency ?? DEFAULT_SUBAGENT_CONCURRENCY,
+    hardLimits?.maxActiveSubagents ?? Infinity, hardLimits?.roles?.subagent ?? hardLimits?.roles?.other ?? Infinity);
+}
+
+// Use configured ceilings, not the initial heuristic profile or live slot
+// count. The latter changes during a run and would invalidate the prefix.
+export function subagentCapacity(settings, writable, plan = budgetStorage.getStore()?.plan) {
+  const disabled = plan?.mayDelegate === false || plan?.hardLimits?.maxTotalSubagents === 0;
+  const active = disabled ? 0 : Math.min(settings.maxActive, plan ? sharedPoolLimit(plan) : Infinity);
+  const writers = !writable || plan?.hardLimits?.roles?.builder === 0 ? 0
+    : Math.min(active, settings.builderLimit, plan?.builderConcurrency ?? Infinity);
+  return { active, writers };
+}
+
+function useSharedPool(context) {
+  const { hardLimits } = context.plan;
+  const limit = sharedPoolLimit(context.plan);
+  if (!Number.isSafeInteger(limit) || limit < 1) throw budgetError('Task budget prohibits Subagents.', { limit });
+  context.sharedPool = true;
+  context.limits = mergeLimits(context.limits, { maxActiveSubagents: limit,
+    maxTotalSubagents: hardLimits?.maxTotalSubagents, roles: { subagent: limit } });
+}
+
 function elevate(context, nextProfile, reason) {
   if (!PROFILE_LIMITS[nextProfile] || profileAtLeast(context.profile, nextProfile)) return false;
   context.profile = nextProfile;
@@ -219,6 +247,7 @@ function elevate(context, nextProfile, reason) {
       roles: { builder: context.plan.hardLimits?.roles?.builder ?? context.plan.builderConcurrency },
     });
   }
+  if (context.sharedPool) useSharedPool(context);
   notify(context, {
     type: "agent_budget.escalated",
     profile: nextProfile,
@@ -230,6 +259,7 @@ function elevate(context, nextProfile, reason) {
 
 function roleBucket(role) {
   const value = String(role || "").toLowerCase();
+  if (value === 'subagent') return value;
   return Object.hasOwn(PROFILE_LIMITS.large.roles, value) ? value : "other";
 }
 
@@ -331,6 +361,7 @@ export function agentBudgetAllowsTool(toolName) {
 
 export function requestAgentBudgetRole(role) {
   const context = budgetStorage.getStore();
+  if (role === 'subagent' && context?.plan.mayDelegate) return useSharedPool(context);
   if (!context || !context.plan.mayDelegate || context.limits.roles[role] > 0) return;
   if (context.plan.hardLimits?.roles?.[role] === 0 || context.plan.hardLimits?.maxTotalSubagents === 0) return;
   elevate(context, role === "builder" ? "large" : "standard", "model-requested-focused-delegation");
@@ -338,13 +369,16 @@ export function requestAgentBudgetRole(role) {
 
 // Admission queues execution instead of charging failed launch attempts.
 // A slot covers the worker's full execution including Builder integration.
-export async function withAgentBudgetAdmission({ role, signal, systemOwned = false }, execute) {
+export async function withAgentBudgetAdmission({ role, writable = false, signal, systemOwned = false }, execute) {
   await waitForRuntimeResume(signal);
   const context = budgetStorage.getStore();
   if (!context || systemOwned) return execute();
   requestAgentBudgetRole(role);
+  if (writable) role = "builder"; // Charge a writer slot without changing the worker's identity.
   const limit = context.limits.maxActiveSubagents;
-  if (!limit || role === "builder" && context.plan.builderConcurrency === 0) throw budgetError("Task budget prohibits active subagents.", { role });
+  if (!limit || !context.plan.mayDelegate || context.limits.maxTotalSubagents === 0 ||
+      role === "builder" && (context.plan.builderConcurrency === 0 || context.plan.hardLimits?.roles?.builder === 0))
+    throw budgetError("Task budget prohibits active subagents.", { role });
   const available = (kind) => context.admissionActive < context.limits.maxActiveSubagents && (kind !== "builder" || context.plan.builderConcurrency == null || context.admissionBuilders < context.plan.builderConcurrency);
   const telemetry = () => notify(context, { type: "agent_budget.queue", runningBuilders: context.admissionBuilders, queuedBuilders: context.admissionQueue.filter((entry) => entry.role === "builder").length, builderConcurrency: context.plan.builderConcurrency });
   await new Promise((resolveWait, rejectWait) => {

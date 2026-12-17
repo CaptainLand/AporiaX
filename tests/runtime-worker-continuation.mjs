@@ -1,3 +1,4 @@
+import { withPresets } from './fixtures/role-settings.js';
 import assert from "node:assert/strict";
 import {mkdtemp,writeFile,rm} from "node:fs/promises";
 import {join} from "node:path";
@@ -48,7 +49,7 @@ try {
     if(main===5)return call('accept-b','review_subagent_result',{agent_id:'continuation-sub-1',report_id:'continuation-sub-1:2',decision:'accepted',reason:'The continuation explains the retained file evidence.',evidence_ids:['continuation-sub-1:1:read']});
     assert(continued);return sse({content:"Both parts complete."});
   };
-  const result=await runHarness({runId:"continuation",taskId:"fixture",workspacePath:root,provider:{id:"fake",name:"fake",vendor:"openai",baseUrl:"https://test.invalid/v1",apiKey:"fake",models:[{id:"test",supportsTools:true,contextWindow:32000}]},modelId:"test",permission:"read-only",approvalMode:"manual",language:"en",signal:controller.signal,messages:[{role:"user",content:"Explore the file and follow up."}],agentBudget:{profile:"read",maxTotalSubagents:1,maxActiveSubagents:1},onEvent:e=>events.push(e)});
+  const result=await runHarness({ roleSettings: withPresets('explore'),runId:"continuation",taskId:"fixture",workspacePath:root,provider:{id:"fake",name:"fake",vendor:"openai",baseUrl:"https://test.invalid/v1",apiKey:"fake",models:[{id:"test",supportsTools:true,contextWindow:32000}]},modelId:"test",permission:"read-only",approvalMode:"manual",language:"en",signal:controller.signal,messages:[{role:"user",content:"Explore the file and follow up."}],agentBudget:{profile:"read",maxTotalSubagents:1,maxActiveSubagents:1},onEvent:e=>events.push(e)});
   assert.equal(result.status,"completed");assert(continued);assert.equal(worker,3);
   assert(!events.some(e=>e.type==="agent_budget.denied"));
   assert.equal(kernel.sessions.get("continuation-sub-1").metadata.continuations,1);

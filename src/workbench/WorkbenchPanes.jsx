@@ -3,7 +3,6 @@ import hljs from "highlight.js/lib/common";
 import { TerminalPane } from "./TerminalPane.jsx";
 import { ArrowLeft, ArrowRight, ChevronRight, FileText, GitCompare, GitBranch, Globe, RotateCcw, TerminalSquare, MessagesSquare } from "lucide-react";
 import { TemporaryChatPane as SideChatPane } from "./TemporaryChatPane.jsx";
-import { TeamChatPane } from '../team-chat/TeamChatPane.jsx';
 import { MarkdownPreview } from "./MarkdownPreview.jsx";
 import { DocxPreview } from "./DocxPreview.jsx";
 import { GitPane } from "./GitPane.jsx";
@@ -74,10 +73,10 @@ export function WorkbenchContent({
             <MessagesSquare size={20} strokeWidth={1.6} />
             {tr("临时聊天", "Temporary chat")}
           </button>
-          <button type="button" className="workbench-empty-card" onClick={() => workbench.open("route")}>
+          {workbench.isViewEnabled?.("route") !== false && <button type="button" className="workbench-empty-card" onClick={() => workbench.open("route")}>
             <GitCompare size={20} strokeWidth={1.6} />
             {tr("变更", "Changes")}
-          </button>
+          </button>}
           <button type="button" className="workbench-empty-card" onClick={() => workbench.create("browser")}>
             <Globe size={20} strokeWidth={1.6} />
             {tr("浏览器", "Browser")}
@@ -86,10 +85,10 @@ export function WorkbenchContent({
             <TerminalSquare size={20} strokeWidth={1.6} />
             {tr("终端", "Terminal")}
           </button>
-          <button type="button" className="workbench-empty-card" onClick={openFile}>
+          {workbench.isViewEnabled?.("workspace") !== false && <button type="button" className="workbench-empty-card" onClick={openFile}>
             <FileText size={20} strokeWidth={1.6} />
             {tr("文件", "File")}
-          </button>
+          </button>}
           <button type="button" className="workbench-empty-card" onClick={() => workbench.open("git")}>
             <GitBranch size={20} strokeWidth={1.6} /> Git
           </button>
@@ -100,7 +99,6 @@ export function WorkbenchContent({
   if (tab.kind === "route") return builtins.route;
   if (tab.kind === "git") return <GitPane key={workbench.key} workbench={workbench} />;
   if (tab.kind === "sidechat") return <SideChatPane key={workbench.key} task={task} workbench={workbench} {...sideChat} />;
-  if (tab.kind === 'teamchat') return <TeamChatPane key={workbench.key} task={task} tab={tab} workbench={workbench} {...sideChat} />;
   if (tab.kind === "understanding") return builtins.understanding;
   if (tab.kind === "workspace") {
     return (

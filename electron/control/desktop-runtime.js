@@ -65,7 +65,7 @@ export function createExternalTaskAdapter({ dataDirectory, startHarnessTask, tas
           clientId: options.clientId, detached: true, signal: options.signal, strictProvider: true,
           onEvent: options.onEvent, onResult: options.onResult,
           transformResult: async result => finalizeControlWorkspace(handle,
-            { ...result, controlUsage: localControlPolicySnapshot(policy) }),
+            { ...result, controlUsage: localControlPolicySnapshot(policy) }, { releaseBaseline: result.status === "completed" }),
         }));
         return { ...descriptor, workspacePath: handle.workspacePath, workspace: handle.workspace };
       });

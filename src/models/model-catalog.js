@@ -143,6 +143,29 @@ export function getModel(providers, providerId, modelId) {
   );
 }
 
+export function resolveDesktopPetModel(providers, activeTask) {
+  if (activeTask && (activeTask.providerId || activeTask.modelId)) {
+    const selected = getModel(providers, activeTask.providerId, activeTask.modelId);
+    if (
+      selected?.id &&
+      !selected.disabled &&
+      (!activeTask.providerId || selected.providerId === activeTask.providerId) &&
+      (!activeTask.modelId || selected.id === activeTask.modelId)
+    ) {
+      return { model: { providerId: selected.providerId, modelId: selected.id }, unavailableModel: null };
+    }
+    return {
+      model: null,
+      unavailableModel: { providerId: activeTask.providerId || "", modelId: activeTask.modelId || "" },
+    };
+  }
+  const fallback = getAvailableModels(providers).find((item) => !item.disabled);
+  return {
+    model: fallback?.id ? { providerId: fallback.providerId, modelId: fallback.id } : null,
+    unavailableModel: null,
+  };
+}
+
 export function getDefaultTaskConfig(providers) {
   const model = getAvailableModels(providers).find((model) => !model.disabled) || EMPTY_MODEL;
   return {

@@ -9,6 +9,7 @@ import {
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { assertLocalControlMcp, consumeLocalControlToolCall } from "./control/policy.js";
+import { approvalSkippedError, MCP_READ_PROOF } from './runtime/approve-all-policy.js';
 
 const { version: appVersion } = createRequire(import.meta.url)("../package.json");
 
@@ -106,7 +107,7 @@ function schemaObject(inputSchema) {
 }
 
 function readOnlyTool(tool) {
-  return tool?.annotations?.readOnlyHint === true;
+  return tool?.annotations?.readOnlyHint === true && tool.annotations.destructiveHint !== true;
 }
 
 function publicToolRecord(connection, tool, localName) {
@@ -465,6 +466,9 @@ export class AporiaXMcpRuntime {
   hasTool(name) {
     return this.#tools.has(String(name || "")) || CORE_NAMES.has(String(name || ""));
   }
+  isReadOnlyTool(name) {
+    return this.#tools.get(name)?.public.readOnly === true;
+  }
 
   selectedToolDefinitions(names, permissionMode = 'read-only') {
     const allowed = new Set(this.toolCatalog(permissionMode).map(tool => tool.name));
@@ -763,6 +767,7 @@ export class AporiaXMcpRuntime {
       throw new Error(`MCP tool ${record.public.name} requires approval.`);
     }
     const approval = await requestApproval({
+      [MCP_READ_PROOF]: record.public.readOnly && !record.public.destructive,
       kind: record.public.readOnly ? "read" : "control",
       title: `允许 MCP 工具：${record.public.title}`,
       command: `${record.public.serverId} / ${record.public.remoteName}`,
@@ -777,11 +782,12 @@ export class AporiaXMcpRuntime {
       },
     });
     if (!approval?.approved) {
+      if (approval?.skipped) throw approvalSkippedError(approval.reason, true);
       throw new Error(`The user rejected MCP tool: ${record.public.remoteName}`);
     }
   }
 
-  async call(name, args = {}, { requestApproval, signal } = {}) {
+  async call(name, args = {}, { requestApproval, signal, requireReadOnly = false } = {}) {
     signal?.throwIfAborted();
     const localName = String(name || "");
     consumeLocalControlToolCall();
@@ -842,6 +848,7 @@ export class AporiaXMcpRuntime {
 
     const record = this.#tools.get(localName);
     if (!record) throw new Error(`Unknown MCP tool: ${localName}`);
+    if (requireReadOnly && !record.public.readOnly) throw Error("MCP tool permissions changed; refresh tools and retry.");
     assertLocalControlMcp({ server: record.connection.server, serverVersion: record.connection.serverVersion, toolName: record.public.remoteName });
     if (this.#permissionMode === "read-only" && !record.public.readOnly) throw new Error("MCP tool is not available in read-only mode.");
     await this.#approve(record, requestApproval);
@@ -917,32 +924,37 @@ export class AporiaXMcpRuntime {
 
   // Local native evidence shares the task-owned pager. No MCP server is called,
   // no user path is accepted, and Builder-only tool sets remain unchanged.
-  async retainNativeResult(result) {
+  async retainNativeResult(result, { archiveAbove = 8_000, projectArchived } = {}) {
     if (this.#permissionMode === "builder-write" || !this.#resultStore.persistent ||
         !result || typeof result !== "object" || result.resultRef) return result;
     const text = JSON.stringify(result);
-    if (text.length <= 16_000 || text.length > 1_000_000) return result;
+    if (text.length <= archiveAbove || text.length > 1_000_000) return result;
     const key = createHash("sha256").update(text).digest("hex");
     let resultRef = this.#nativeResultRefs.get(key);
     if (!resultRef) {
-      resultRef = await this.#resultStore.put(text);
+      try { resultRef = await this.#resultStore.put(text); }
+      catch (error) {
+        // Optional receipt compression must not turn a completed command into a failure.
+        return result;
+      }
       this.#nativeResultRefs.set(key, resultRef);
       if (this.#nativeResultRefs.size > 128) this.#nativeResultRefs.delete(this.#nativeResultRefs.keys().next().value);
     }
-    return { ...result, resultRef };
+    const retained = { ...result, resultRef };
+    return projectArchived && resultRef?.id ? projectArchived(retained) : retained;
   }
 
   async #modelResult(result) {
     const text = JSON.stringify(result) ?? "null";
     const compacted = compactMcpResult(result);
-    if (text.length <= 24_000 && JSON.stringify(compacted) === text) return compacted;
+    if (text.length <= 12_000 && JSON.stringify(compacted) === text) return compacted;
     let resultRef = null;
     let storageError;
     try { resultRef = await this.#resultStore.put(text); }
     catch (error) { storageError = String(error?.message || error); }
     return {
       ...(typeof result?.isError === "boolean" ? { isError: result.isError } : {}),
-      content: [{ type: "text", text: `${text.slice(0, 12_000)}\n[MCP result preview; full JSON is ${text.length} characters]` }],
+      content: [{ type: "text", text: `${text.slice(0, 8_000)}\n[MCP result preview; full JSON is ${text.length} characters]` }],
       truncated: true, resultRef,
       ...(storageError ? { storageError, warning: "The original tool completed but its full result could not be saved. Do not repeat a side-effecting action just to retrieve output." } : {}),
     };

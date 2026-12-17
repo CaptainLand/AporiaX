@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const helper = await readFile(join(root, 'build/installer-legacy-update.nsh'), 'utf8');
-const hook = await readFile(join(root, 'build/installer.nsh'), 'utf8');
+const hook = await readFile(join(root, 'build/legacy-installer.nsh'), 'utf8');
+await assert.rejects(access(join(root, 'build/installer.nsh')), { code: 'ENOENT' });
 assert.match(hook, /installer-legacy-update\.nsh/);
 assert.match(helper, /customPageAfterChangeDir/);
 assert.match(helper, /GetDParameter \$ApLegacyExplicit/);

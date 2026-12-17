@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import { validateApprovalResponse } from "./approval-response.js";
 import { withDurableRun } from "../runtime/durable-run.js";
 import { preserveDeliveredReply } from '../../shared/reply-delivery.js';
+import { taskModelChanged } from '../../shared/task-model-selection.js';
 import { createRunControl } from "../runtime/run-control.js";
+import { continueWitness } from '../runtime/witness-continuation.js';
+import { createWitnessJournalWriter, WITNESS_DELTA_EVENT } from '../runtime/witness-journal.js';
 import { clarificationScope, createClarificationSession } from "../runtime/user-clarification.js";
 import {
   acknowledgeRecoverableRun,
@@ -15,6 +18,8 @@ import {
   listRunRecords,
   readRunResult,
   readRunEvents,
+  readRunWitnessHistory,
+  readRunModelUsage,
   sanitizeRunResult,
   markRunRecoveryStarted,
   updateRunJournalMetadata,
@@ -26,6 +31,7 @@ import {
   readRunEvidence,
   readClarificationLedger,
   writeClarificationLedger,
+  maintainRunJournalStore,
 } from "../run-store.js";
 
 function createAbortError(message = "The task was interrupted.") {
@@ -36,7 +42,7 @@ function createAbortError(message = "The task was interrupted.") {
 function normalizeSteeringMessage(message = {}) {
   const content = String(message?.content || "").trim();
   const attachments = Array.isArray(message?.attachments)
-    ? message.attachments.slice(0, 6)
+    ? message.attachments.slice()
     : [];
   if (!content && attachments.length === 0) return null;
   return {
@@ -44,6 +50,9 @@ function normalizeSteeringMessage(message = {}) {
     role: "user",
     content,
     attachments,
+    ...Object.fromEntries(["aporiaSkillContext", "aporiaWorkspaceContext", "workspaceMentionOriginalContent", "skillOriginalContent"]
+      .filter(key => typeof message[key] === "string").map(key => [key, message[key]])),
+    ...(Array.isArray(message.activatedSkills) ? { activatedSkills: message.activatedSkills.filter(skill => typeof skill?.name === "string") } : {}),
     createdAt: String(message?.createdAt || new Date().toISOString()),
   };
 }
@@ -60,6 +69,43 @@ export class HarnessTaskRuntime {
   #startingRuns = new Map();
   #activeListeners = new Set();
   #finishedListeners = new Set();
+  #lastMaintenanceAt = 0;
+  #completedSinceMaintenance = 0;
+  #maintenanceTimer = null;
+  #graceMaintenanceTimer = null;
+  #runIdleMaintenance() {
+    if (this.hasActiveRuns()) return;
+    this.#lastMaintenanceAt = Date.now();
+    this.#completedSinceMaintenance = 0;
+    let directory = "";
+    try { directory = this.#directory(); } catch { return; }
+    void maintainRunJournalStore(directory, {
+      keepRunIds: [...this.#activeRuns.keys(), ...this.#startingRuns.keys()],
+      canMaintain: () => !this.hasActiveRuns(),
+      canRebuild: () => !this.hasActiveRuns(),
+    }).catch(error => console.warn("Idle journal maintenance failed", error?.code || error?.name));
+  }
+  #scheduleMaintenance() {
+    this.#completedSinceMaintenance += 1;
+    if (this.hasActiveRuns()) return;
+    // Schedule a post-grace-window idle sweep (16 min) so completed run contexts
+    // and orphan chunks don't sit unpruned across idle sessions.
+    if (!this.#graceMaintenanceTimer) {
+      this.#graceMaintenanceTimer = setTimeout(() => {
+        this.#graceMaintenanceTimer = null;
+        this.#runIdleMaintenance();
+      }, 16 * 60 * 1000);
+      this.#graceMaintenanceTimer.unref?.();
+    }
+    if (this.#maintenanceTimer) return;
+    const now = Date.now();
+    if (this.#completedSinceMaintenance < 5 && now - this.#lastMaintenanceAt < 10 * 60 * 1000) return;
+    this.#maintenanceTimer = setTimeout(() => {
+      this.#maintenanceTimer = null;
+      this.#runIdleMaintenance();
+    }, 1500);
+    this.#maintenanceTimer.unref?.();
+  }
   subscribeActiveRuns(listener) {
     this.#activeListeners.add(listener);
     listener(this.listActiveRuns());
@@ -121,8 +167,10 @@ export class HarnessTaskRuntime {
   }
 
   #publish(record, payload, { journal = true } = {}) {
+    const visible = record.previousWitness && payload.type === 'witness.updated' && payload.witness
+      ? { ...payload, witness: continueWitness(record.previousWitness, payload.witness, record.runId) } : payload;
     try {
-      record.onEvent?.(payload);
+      record.onEvent?.(visible);
     } catch {
       // Client/renderer observers are not part of task ownership.
     }
@@ -130,7 +178,7 @@ export class HarnessTaskRuntime {
       this.#eventBus?.emit({
         runId: record.runId,
         taskId: record.taskId,
-        ...payload,
+        ...visible,
       });
     } catch {
       // Observability is best-effort.
@@ -143,10 +191,31 @@ export class HarnessTaskRuntime {
 
   #queueJournal(record, event) {
     if (record.persistenceError) return;
+    if (event.type === 'witness.updated') {
+      record.encodeWitness ||= createWitnessJournalWriter();
+      event = record.encodeWitness(event);
+      if (!event) return;
+    }
     record.pendingEvents.push(event);
     record.pendingBytes += Buffer.byteLength(JSON.stringify(event));
     if (this.#startingRuns.has(record.runId)) return;
-    const stream = ["response.delta", "witness.updated"].includes(event.type);
+    const stream = [
+      "response.delta",
+      "response.progress",
+      "response.activity",
+      "response.reset",
+      "witness.updated",
+      WITNESS_DELTA_EVENT,
+      "context.usage",
+      "tool.progress",
+      "subagent.tool.progress",
+      "subagent.progress",
+      "subagent.response.progress",
+      "process.output",
+      "tool.requested",
+      "tool.started",
+      "file.changed",
+    ].includes(event.type);
     if (!stream || record.pendingEvents.length >= 64 || record.pendingBytes >= 64_000) {
       this.#flushJournal(record);
     } else if (!record.journalTimer) {
@@ -224,6 +293,8 @@ export class HarnessTaskRuntime {
       workspacePath: record.workspacePath || "",
       phase: this.#startingRuns.has(record.runId) ? "preparing" : "running",
       paused: record.control.paused,
+      activeRequests: record.control.activeRequests || 0,
+      activeTools: record.control.activeTools || 0,
       pauseReasons: record.control.snapshot().pauseReasons,
       clarifications: record.clarification?.snapshot() || [],
       startedAt: record.startedAt,
@@ -253,6 +324,10 @@ export class HarnessTaskRuntime {
     return readRunEvents(this.#directory(), runId, options);
   }
 
+  readModelUsage(runId, options = {}) {
+    return readRunModelUsage(this.#directory(), runId, options);
+  }
+
   getPendingApprovals(runId) {
     return [...this.#pendingApprovals.values()]
       .filter(approval => runId === undefined || approval.runId === String(runId))
@@ -265,8 +340,9 @@ export class HarnessTaskRuntime {
     return Promise.all(records.map(async record => {
       const key = clarificationScope({ taskId: record.taskId, sourceUserId: record.sourceUserId, runId: record.runId });
       const ledger = await readClarificationLedger(this.#directory(), key);
-      return { ...record, clarifications: (ledger?.questions || []).map((question, index) => ({
-        ...question, runId: record.runId, taskId: record.taskId, ordinal: index + 1, limit: 2,
+      const resultContent = record.resultContent;
+      return { ...record, ...(resultContent ? { resultContent } : {}), clarifications: (ledger?.questions || []).map((question, index) => ({
+        ...question, runId: record.runId, taskId: record.taskId, ordinal: index + 1, limit: null,
       })) };
     }));
   }
@@ -316,6 +392,8 @@ export class HarnessTaskRuntime {
       taskId: String(taskId || ""),
       clientId: String(clientId || ""),
       workspacePath: metadata?.workspacePath || "",
+      providerId: metadata?.providerId,
+      modelId: metadata?.modelId,
       controller,
       control,
       journalTail: Promise.resolve(),
@@ -323,6 +401,7 @@ export class HarnessTaskRuntime {
       pendingBytes: 0,
       journalTimer: null,
       approvalGrants: new Set(),
+      approvalGrantWrites: new Map(),
       startedAt: new Date().toISOString(),
       onEvent,
       onResult,
@@ -330,21 +409,25 @@ export class HarnessTaskRuntime {
 
     this.#startingRuns.set(safeRunId, record);
     this.#notifyActive();
-    try { await beginRunJournal(this.#directory(), {
-      runId: safeRunId,
-      taskId,
-      assistantId: metadata?.assistantId,
-      sourceUserId: metadata?.sourceUserId,
-      prompt: metadata?.prompt,
-      workspacePath: metadata?.workspacePath,
-      providerId: metadata?.providerId,
-      modelId: metadata?.modelId,
-      recoveryOfRunId: recoveryContext?.runId,
-    }); } catch (error) {
+    try {
+      if (recoveryContext?.runId) record.previousWitness = await readRunWitnessHistory(this.#directory(), recoveryContext.runId, taskId);
+      await beginRunJournal(this.#directory(), {
+        runId: safeRunId,
+        taskId,
+        assistantId: metadata?.assistantId,
+        sourceUserId: metadata?.sourceUserId,
+        prompt: metadata?.prompt,
+        workspacePath: metadata?.workspacePath,
+        providerId: metadata?.providerId,
+        modelId: metadata?.modelId,
+        recoveryOfRunId: recoveryContext?.runId,
+      });
+    } catch (error) {
       this.#startingRuns.delete(safeRunId); this.#notifyActive(); throw error;
     }
     this.#activeRuns.set(safeRunId, record);
     this.#startingRuns.delete(safeRunId);
+    this.#publish(record, { type: "run.journaled", timestamp: record.startedAt });
     this.#flushJournal(record);
     let lastPauseKey = "";
     const onControlChange = (state) => {
@@ -370,46 +453,50 @@ export class HarnessTaskRuntime {
     control.setOnline(this.#environment.online);
     this.#notifyActive();
 
-    const emit = (payload = {}) => {
-      const event = {
-        timestamp: payload?.timestamp || new Date().toISOString(),
-        ...payload,
-      };
-      try {
-        record.onEvent?.(event);
-      } catch {
-        // A renderer/client disappearing must never terminate the task.
-      }
-      try {
-        this.#eventBus?.emit({ runId: safeRunId, taskId: record.taskId, ...event });
-      } catch {
-        // Observability is best-effort; task execution remains authoritative.
-      }
-      this.#queueJournal(record, event);
-      return event;
-    };
+    const emit = (payload = {}) => this.#publish(record, {
+      timestamp: payload?.timestamp || new Date().toISOString(),
+      ...payload,
+    });
 
     const requestApproval = async (details = {}) => {
       if (controller.signal.aborted) {
         return Promise.resolve({ approved: false, interrupted: true });
       }
-      const grantKey = ["recovery-reconciliation", "agent-role-change"].includes(details?.kind) ? ""
+      const grant = details.canRememberForRun === false || ["recovery-reconciliation", "agent-role-change", "skill-install"].includes(details.kind) ? null
         : details?.kind === "project-script-trust"
-          ? (details.projectFingerprint ? `project-script:${details.projectFingerprint}` : "")
-          : String(this.#approvalGrantKey(details) || "");
+          ? (details.projectFingerprint ? { key: `project-script:${details.projectFingerprint}`, view: { kind: 'project-script' } } : null)
+          : this.#approvalGrantKey(details);
+      const grantKey = typeof grant === 'string' ? grant : typeof grant?.key === 'string' ? grant.key : '';
+      const similarApproval = grantKey ? grant?.view || null : null;
+      const remembered = () => {
+        emit({ type: 'approval.automatic', tool: details.toolName || details.tool, mode: 'similar-run-grant', similarApproval });
+        return { approved: true, remembered: true };
+      };
       if (grantKey && record.approvalGrants.has(grantKey)) {
-        return Promise.resolve({ approved: true, remembered: true });
+        return remembered();
       }
       const approvalId = randomUUID();
       try {
         await this.#flushJournal(record);
         if (record.persistenceError) throw record.persistenceError;
+        if (controller.signal.aborted) return { approved: false, interrupted: true };
+        if (grantKey && record.approvalGrants.has(grantKey)) return remembered();
         await saveRunCheckpoint(this.#directory(), safeRunId, {
           scopeId: "approval:" + approvalId, phase: "approval-pending",
           approval: { id: approvalId, kind: details.kind, tool: details.tool, title: details.title,
             command: String(details.command || "").slice(0, 4000), cwd: details.cwd },
           requiresFreshApproval: true,
         });
+        // A matching click may have queued its durable write while this
+        // request was saving its checkpoint. Do not open another prompt.
+        const grantWrite = record.approvalGrantWrites.get(grantKey);
+        if (grantWrite) await grantWrite;
+        if (record.persistenceError) throw record.persistenceError;
+        if (!controller.signal.aborted && grantKey && record.approvalGrants.has(grantKey)) {
+          await saveRunCheckpoint(this.#directory(), safeRunId, { scopeId: 'approval:' + approvalId,
+            phase: 'approval-resolved', approved: true, scope: 'run', requiresFreshApproval: true });
+          return remembered();
+        }
       } catch (error) {
         this.#persistenceFailed(record, error);
         throw record.persistenceError;
@@ -426,7 +513,7 @@ export class HarnessTaskRuntime {
           runId: safeRunId,
           clientId: record.clientId,
           grantKey,
-          publicDetails: sanitizeRunResult({ id: approvalId, canRememberForRun: Boolean(grantKey),
+          publicDetails: sanitizeRunResult({ id: approvalId, canRememberForRun: Boolean(grantKey), similarApproval,
             ...Object.fromEntries(["kind", "tool", "title", "command", "cwd", "path", "description", "reason", "capability"]
               .filter(key => details[key] !== undefined).map(key => [key, details[key]])) }, { maxBytes: 32_000 }),
           resolve: (response) => {
@@ -434,12 +521,14 @@ export class HarnessTaskRuntime {
             resolveApproval(response);
           },
         });
+        const { deletionGrant: _internalGrant, ...publicDetails } = details;
         emit({
           type: "approval.required",
           approval: {
+            ...publicDetails,
             id: approvalId,
             canRememberForRun: Boolean(grantKey),
-            ...details,
+            similarApproval,
           },
         });
       });
@@ -486,6 +575,12 @@ export class HarnessTaskRuntime {
         await durableWrite(() => saveRunCheckpoint(this.#directory(), safeRunId, { scopeId: "clarification", key: clarificationKey }));
         const result = await withDurableRun({
           requestTrace: { taskId: record.taskId, runId: safeRunId },
+          temporaryRegistry: {
+            file: join(this.#directory(), "security", "temporary-checks.json"),
+            workspacePath: metadata?.workspacePath || recoveryContext?.workspacePath,
+            isRunning: id => this.#activeRuns.has(id) || this.#startingRuns.has(id),
+          },
+          getEventBus: () => this.#eventBus,
           requestCheckpoints: { ...recoveryContext?.checkpoint?.agents },
           recoveryContexts: recoveryContext?.contexts || {},
           control,
@@ -498,6 +593,7 @@ export class HarnessTaskRuntime {
             : null,
           signal: controller.signal,
           checkpoint: (value) => durableWrite(() => saveRunCheckpoint(this.#directory(), safeRunId, value)),
+          compactSnapshots: true,
           context: async (scopeId, state) => {
             await durableWrite(() => saveRunContext(this.#directory(), safeRunId, scopeId, state));
             if (scopeId === safeRunId) record.lastSuccessfulContext = { runId: safeRunId, scopeId, savedAt: new Date().toISOString() };
@@ -518,6 +614,7 @@ export class HarnessTaskRuntime {
           clarification: record.clarification,
           });
         });
+        record.finishing = true;
         deliveredResult = result;
         await control.flush();
         await record.clarification.flush();
@@ -527,7 +624,8 @@ export class HarnessTaskRuntime {
           persistence: { failed: true, lastSuccessfulContext: record.persistenceError.lastSuccessfulContext } };
         await finishRunJournal(this.#directory(), safeRunId, result);
         await this.#notifyFinished(record);
-        return result;
+        return record.previousWitness && result.witness
+          ? { ...result, witness: continueWitness(record.previousWitness, result.witness, safeRunId) } : result;
       } catch (error) {
         await this.#flushJournal(record);
         const retained = preserveReply(record.persistenceError || error);
@@ -561,6 +659,7 @@ export class HarnessTaskRuntime {
           approval.resolve({ approved: false, interrupted: true });
         }
         if (this.#activeRuns.size === 0) {
+          this.#scheduleMaintenance();
           try {
             this.#onIdle?.();
           } catch {
@@ -580,9 +679,15 @@ export class HarnessTaskRuntime {
     };
   }
 
-  interrupt(runId, { clientId = "" } = {}) {
+  interrupt(runId, { clientId = "", pausedModelSwitch = null } = {}) {
     const record = this.#activeRuns.get(String(runId || "")) || this.#startingRuns.get(String(runId || ""));
     if (!record || !clientCanControl(record, clientId)) return false;
+    if (pausedModelSwitch) {
+      const state = this.getActiveRun(runId);
+      if (record.finishing || state.phase !== 'running' || !state.paused || state.activeRequests > 0 || state.activeTools > 0 || state.pendingApprovals ||
+          state.pauseReasons.includes('clarification') || record.controller.signal.aborted ||
+          !taskModelChanged(record, pausedModelSwitch)) return false;
+    }
     record.clarification?.cancel().catch((error) => this.#persistenceFailed(record, error));
     record.controller.abort();
     record.control.abort();
@@ -614,7 +719,7 @@ export class HarnessTaskRuntime {
 
   steer(runId, message, { clientId = "" } = {}) {
     const record = this.#activeRuns.get(String(runId || "")) || this.#startingRuns.get(String(runId || ""));
-    if (!record || !clientCanControl(record, clientId)) return false;
+    if (!record || record.finishing || record.controller.signal.aborted || !clientCanControl(record, clientId)) return false;
     const steeringMessage = normalizeSteeringMessage(message);
     if (!steeringMessage) return false;
     const queued = record.control.enqueueSteering(steeringMessage);
@@ -644,22 +749,36 @@ export class HarnessTaskRuntime {
     }
     const record = this.#activeRuns.get(approval.runId);
     if (!record) return false;
-    this.#pendingApprovals.delete(approval.approvalId);
     const shouldRemember =
       approved && scope === "run" && Boolean(approval.grantKey);
-    const event = { type: "approval.resolved", approval: { id: approval.approvalId, approved, scope }, approved, scope };
-    record.journalTail = record.journalTail
+    const group = [approval];
+    if (shouldRemember) for (const pending of this.#pendingApprovals.values()) {
+      if (pending !== approval && pending.runId === approval.runId && pending.clientId === approval.clientId && pending.grantKey === approval.grantKey) group.push(pending);
+    }
+    for (const pending of group) this.#pendingApprovals.delete(pending.approvalId);
+    const resolvedScope = shouldRemember ? 'run' : 'once';
+    const write = record.journalTail
       .then(async () => {
-        await saveRunCheckpoint(this.#directory(), approval.runId, {
-          scopeId: "approval:" + approval.approvalId, phase: "approval-resolved",
-          approved, scope, requiresFreshApproval: true,
-        });
-        await appendRunJournalEvents(this.#directory(), approval.runId, [event]);
-        this.#publish(record, event, { journal: false });
+        if (record.persistenceError) throw record.persistenceError;
+        const events = [];
+        for (const pending of group) {
+          await saveRunCheckpoint(this.#directory(), pending.runId, {
+            scopeId: "approval:" + pending.approvalId, phase: "approval-resolved",
+            approved, scope: resolvedScope, requiresFreshApproval: true,
+          });
+          events.push({ type: 'approval.resolved', approval: { id: pending.approvalId, approved, scope: resolvedScope }, approved, scope: resolvedScope });
+        }
+        await appendRunJournalEvents(this.#directory(), approval.runId, events);
         if (shouldRemember) record.approvalGrants.add(approval.grantKey);
-        approval.resolve({ approved, remembered: shouldRemember });
+        for (const event of events) this.#publish(record, event, { journal: false });
+        for (const pending of group) pending.resolve({ approved, remembered: shouldRemember });
       })
       .catch((error) => this.#persistenceFailed(record, error));
+    record.journalTail = write;
+    if (shouldRemember) {
+      record.approvalGrantWrites.set(approval.grantKey, write);
+      write.then(() => record.approvalGrantWrites.delete(approval.grantKey));
+    }
     return true;
   }
 

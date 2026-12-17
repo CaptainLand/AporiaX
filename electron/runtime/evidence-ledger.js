@@ -16,6 +16,48 @@ export function commandOutputPreview(result = {}, limit = 8000) {
     .slice(-limit);
 }
 
+// Keep a compact, useful receipt in the model's conversation. Call only after
+// the original executor result was saved in the current task's evidence store.
+export function compactArchivedVerification(result) {
+  const { stdout, stderr, output, preview, ...receipt } = result;
+  const streams = [...new Set([stderr, stdout].filter(value => typeof value === 'string' && value.trim()))];
+  const text = streams.length ? streams.join('\n') : String(output || preview || '');
+  if (text.length <= 2200) return { ...receipt, output: text, fullOutputSaved: true };
+  const excerpt = (start, size) => text.slice(start, start + size);
+  // Prefer an assertion or error plus the lines immediately around it. A test
+  // often logs hundreds of frames before the failure or prints a long stack.
+  const failure = result.exitCode !== 0 ? [...text.matchAll(/^.*(?:AssertionError|ERR_ASSERTION|\bFAIL(?:ED)?\b|\b(?:Type|Syntax|Reference|Range)?Error\s*:).*$/gim)].at(-1) : null;
+  const evidenceStart = failure ? Math.max(0, failure.index - 180) : -1;
+  const chunks = [excerpt(0, 520), ...(evidenceStart > 520 && evidenceStart < text.length - 760 ? [excerpt(evidenceStart, 720)] : []), text.slice(-760)];
+  return { ...receipt, output: chunks.join('\n[Log excerpt omitted; use mcp_read_result with resultRef.id for the original.]\n'),
+    outputTruncated: true, fullOutputSaved: true };
+}
+
+// Called only after the run-owned archive committed. Never advertise unseen bytes as read.
+export function compactArchivedNative(name, result) {
+  if (!result?.resultRef?.id || result.resultRef.readTool !== 'mcp_read_result') return result;
+  if (name === 'run_command') return compactArchivedVerification(result);
+  const note = 'Excerpt; use mcp_read_result with result_id=resultRef.id for the full saved JSON.';
+  if (name === 'read_file' && typeof result.content === 'string' && result.content.length > 8192) {
+    const content = result.content.slice(0, 6144).replace(/[\uD800-\uDBFF\r]$/, '');
+    const endLine = result.startLine + content.split('\n').length - 1;
+    return { ...result, content, truncated: true, hasMore: true, note,
+      ...(result.readRange && { readRange: { start: result.readRange.start,
+        end: result.readRange.start + content.replace(/\r\n/g, '\n').length } }),
+      ...(Number.isInteger(result.startLine) ? { endLine, nextStartLine: endLine }
+        : { nextOffset: (result.offset || 0) + content.length }) };
+  }
+  if (name === 'browser_snapshot' && JSON.stringify(result).length > 12000) {
+    const preview = { ...result, truncated: true, note };
+    for (const key of ['text','content','snapshot']) {
+      if (typeof preview[key] === 'string') preview[key] = preview[key].slice(0, 4000);
+    }
+    if (Array.isArray(preview.controls)) preview.controls = preview.controls.slice(0, 20);
+    return preview;
+  }
+  return result;
+}
+
 export function refreshVerification(state, changes) {
   const version = verificationVersion(changes);
   const latest = new Map();

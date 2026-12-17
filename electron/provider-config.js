@@ -1,46 +1,9 @@
 import { normalizeProviderProtocol } from "./runtime/native-provider-codec.js";
 import { isClaudeModel, claudeReasoningProfile, gptReasoningProfile, normalizeReasoningEfforts } from "../shared/model-reasoning.js";
 import { randomUUID } from "node:crypto";
-import { DEFAULT_APORIAX_MODEL_GATEWAY_URL } from '../shared/cloud-endpoints.js';
 import { modelSupportsVision, normalizeImageCapability } from "./model-vision.js";
 
 export const APORIA_CLOUD_PROVIDER_ID = "aporia-cloud";
-export const APORIA_CLOUD_FLASH_MODEL_ID = "aporia-cloud-default";
-export const APORIA_CLOUD_PRO_MODEL_ID = "aporia-cloud-pro";
-// Backwards-compatible alias used by existing task defaults and integrations.
-export const APORIA_CLOUD_MODEL_ID = APORIA_CLOUD_FLASH_MODEL_ID;
-export const DEFAULT_APORIA_MODEL_GATEWAY_URL = DEFAULT_APORIAX_MODEL_GATEWAY_URL;
-
-export function createAporiaCloudProvider(baseUrl = DEFAULT_APORIA_MODEL_GATEWAY_URL) {
-  return {
-    id: APORIA_CLOUD_PROVIDER_ID,
-    name: "Aporia Cloud",
-    vendor: "aporia",
-    kind: "aporia-cloud",
-    source: "aporia-cloud",
-    billing: "weekly-quota",
-    managed: true,
-    requiresAccount: true,
-    baseUrl: normalizeProviderBaseUrl(baseUrl),
-    models: [
-      {
-        id: APORIA_CLOUD_FLASH_MODEL_ID,
-        name: "DeepSeek V4.1 Flash",
-        shortName: "V4.1 Flash",
-        family: "DeepSeek V4.1",
-        source: "aporia-cloud",
-        billing: "weekly-quota",
-        imageInput: "native",
-        supportsImages: true,
-        supportsThinking: true,
-        thinkingMode: "deepseek",
-        supportsTools: true,
-        contextWindow: 1_000_000,
-      },
-    ],
-  };
-}
-
 export const DEFAULT_DEEPSEEK_PROVIDER = Object.freeze({
   id: "deepseek",
   name: "DeepSeek",
@@ -176,7 +139,7 @@ export function normalizeProviderModels(models, vendor) {
   const values = Array.isArray(models) ? models : [];
   const seen = new Set();
   const normalized = [];
-  for (const input of values.slice(0, 200)) {
+  for (const input of values.slice(0, 5000)) {
     const modelId = String(
       typeof input === "string" ? input : input?.id || "",
     ).trim();
@@ -222,7 +185,7 @@ export function normalizeProviderModels(models, vendor) {
       ...(Number.isSafeInteger(source.maxOutputTokens) && source.maxOutputTokens >= 256 && source.maxOutputTokens <= 128000 ? { maxOutputTokens: source.maxOutputTokens } : {}),
       contextWindow:
         Number.isFinite(Number(source.contextWindow)) &&
-        Number(source.contextWindow) >= 32_000
+        Number(source.contextWindow) >= 2048
           ? Math.min(2_000_000, Math.floor(Number(source.contextWindow)))
           : inferModelContextWindow(modelId, vendor),
     });

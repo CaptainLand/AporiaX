@@ -2,8 +2,7 @@ import { app, safeStorage } from "electron";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { providerChatEndpoint } from "./provider-config.js";
-import { getDesktopAccountRuntime } from "./account/register-desktop-account-ipc.js";
-import { queryCloudVisionCapability, cloudVisionCapabilityError } from "./cloud-vision-capability.js";
+import { localEdition, isAccountProvider } from "../shared/desktop-edition.js";
 import { modelSupportsVision } from "./model-vision.js";
 import { createOpenAICompatibleProvider } from './runtime/provider-stream.js';
 import {
@@ -22,15 +21,11 @@ function getProviderStorePath() {
   return join(app.getPath("userData"), "aporiax-providers.json");
 }
 
-export function getCloudVisionCapability(options = {}) {
-  const account = getDesktopAccountRuntime();
-  return queryCloudVisionCapability((path, init) => account.fetchModelGateway(path, init), options);
-}
-
 async function readProviderRecords() {
   try {
     const stored = JSON.parse(await readFile(getProviderStorePath(), "utf8"));
-    return Array.isArray(stored?.providers) ? stored.providers : [];
+    const records = Array.isArray(stored?.providers) ? stored.providers : [];
+    return localEdition ? records.filter(record => !isAccountProvider(record)) : records;
   } catch (error) {
     if (error?.code === "ENOENT") return [];
     throw new Error("Unable to read saved providers for the vision proxy.", {
@@ -66,7 +61,7 @@ function normalizeAssistantContent(content) {
     .trim();
 }
 
-async function callVisionProvider({ provider, model, message, signal }) {
+async function callVisionProvider({ provider, model, message, images, signal }) {
   const apiKey = decryptProviderKey(provider);
   if (!apiKey && provider?.vendor !== "local" && provider?.source !== "local") {
     throw new Error(
@@ -89,7 +84,7 @@ async function callVisionProvider({ provider, model, message, signal }) {
       },
       body: JSON.stringify({
         model: model.id,
-        messages: buildVisionMessages(message),
+        messages: buildVisionMessages(message, images),
         stream: false,
         max_tokens: VISION_MAX_OUTPUT_TOKENS,
       }),
@@ -133,16 +128,9 @@ function resolveMainModel(records, request) {
 }
 
 export async function prepareVisionProxyRequest(request, { signal, onEvent } = {}) {
+  if (localEdition && isAccountProvider({ id: request?.providerId })) throw new Error("请先选择自己的模型 API。");
   const messages = Array.isArray(request?.messages) ? request.messages : [];
   if (!hasImageAttachments(messages)) return request;
-
-  // Flash sees the original images natively. Never call the retired Qwen
-  // observation route or silently borrow a user's separate BYOK provider.
-  if (String(request?.providerId || "") === APORIA_CLOUD_PROVIDER_ID) {
-    const capability = await getCloudVisionCapability({ signal });
-    if (capability.status !== "ready") throw cloudVisionCapabilityError(capability);
-    return request;
-  }
 
   const records = await readProviderRecords();
   const main = resolveMainModel(records, request);
@@ -164,15 +152,15 @@ export async function prepareVisionProxyRequest(request, { signal, onEvent } = {
       nextMessages.push(message);
       continue;
     }
-    const observation = await callVisionProvider({
-      provider: candidate.provider,
-      model: candidate.model,
-      message,
-      signal,
-    });
+    const observations = [];
+    for (let offset = 0; offset < images.length; offset += 8) {
+      const batch = images.slice(offset, offset + 8);
+      const observation = await callVisionProvider({ provider: candidate.provider, model: candidate.model, message, images: batch, signal });
+      observations.push(images.length > 8 ? `[图片 ${offset + 1}–${offset + batch.length}]\n${observation}` : observation);
+    }
     proxiedImages += images.length;
     nextMessages.push(
-      mergeVisionObservation(message, observation, {
+      mergeVisionObservation(message, observations.join('\n\n'), {
         providerName: candidate.provider?.name || candidate.provider?.id,
         modelId: candidate.model?.id,
       }),

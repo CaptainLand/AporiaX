@@ -2,6 +2,7 @@ import {
   createHarnessEventBus,
   getDefaultHarnessEventBus,
 } from "./harness/event-bus.js";
+import { runtimeEventBus } from "./runtime/durable-run.js";
 import {
   agentBudgetAllowsTool,
   currentAgentBudget,
@@ -17,6 +18,7 @@ const DEFAULT_PERMISSION_POLICIES = {
     list_agent_roles: "allow",
     request_user_input: "allow",
     read_conversation_history: "allow",
+    enable_task_tools: "allow",
     read_skill_resource: "allow",
     search_skills: "allow",
     delegate_subagent: "allow",
@@ -66,6 +68,7 @@ const DEFAULT_PERMISSION_POLICIES = {
     manage_agent_role: "ask",
     request_user_input: "allow",
     read_conversation_history: "allow",
+    enable_task_tools: "allow",
     read_skill_resource: "allow",
     search_skills: "allow",
     delegate_subagent: "allow",
@@ -279,7 +282,7 @@ export function createEventEmitter(onEvent, options = {}) {
   const bus = createHarnessEventBus({
     onEvent,
     now: options.now,
-    maxHistory: options.maxHistory ?? 1_000,
+    maxHistory: options.maxHistory ?? 256,
   });
   const emit = (event) => {
     if (event?.type === "turn.started") {
@@ -289,7 +292,7 @@ export function createEventEmitter(onEvent, options = {}) {
     enforceAgentBudgetEvent(event);
     const enriched = bus.emit(event);
     const sharedBus = getDefaultHarnessEventBus();
-    if (enriched && options.forwardShared !== false && sharedBus && sharedBus !== bus) {
+    if (enriched && options.forwardShared !== false && sharedBus && sharedBus !== bus && sharedBus !== runtimeEventBus()) {
       const {
         sequence: runtimeSequence,
         timestamp: runtimeTimestamp,

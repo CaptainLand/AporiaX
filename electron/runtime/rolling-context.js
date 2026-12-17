@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { contextReserveTokens, estimateConversationTokens } from "../agent-context.js";
 import { isHumanMessage } from "./task-conversation.js";
 import { isAnchorRestoreNotice } from "../anchor-restore-notice.js";
-import { explicitlyReplacesAllConstraints } from "./human-constraints.js";
+import { containsHistoricalScopeConstraint, explicitlyReplacesAllConstraints } from "./human-constraints.js";
 import { createLoopRequestIdentity, withLoopRequestIdentity } from "./cloud-request-identity.js";
 import { runtimeRunControl } from "./durable-run.js";
 import { modelReasoningParameters } from "../../shared/model-reasoning.js";
@@ -27,7 +27,9 @@ function durableConstraint(message) {
   if (!isHumanMessage(message) || message.aporiaSupersededBy) return false;
   // Conservative: keep the WHOLE source of explicit persistent/negative rules,
   // not a model's paraphrase. False positives cost context, not user constraints.
-  return /始终|一直|长期|以后|今后|每次|务必|必须|禁止|不要|不得|不允许|不能|仅限|只允许|保留|remember|always|never|must(?:\b|_)|do[ _]not|don't|only (?:use|allow)|keep\b|from now on/i.test(textOf(message));
+  const text = textOf(message);
+  return containsHistoricalScopeConstraint(text) ||
+    /一直|长期|不允许|remember|must_|do_not|from now on/i.test(text);
 }
 
 /** Local working projection. Originals remain in history/the durable run store.
@@ -115,25 +117,37 @@ export class RollingContext {
         ...modelReasoningParameters(provider, { modelId, thinking: false, effort: "low" }),
         messages: [{ role: "system", content: POLICY }, { role: "user", content: JSON.stringify({
           revision: this.state.revision, previous_summary: this.state.summary, sources }) }] });
+      const empty = makeBody(), tokenLimit = Math.min(24000, hard * .7);
+      let usedChars = JSON.stringify(empty).length, usedTokens = estimateConversationTokens(empty.messages);
+      let archivedCount = 0;
+      const batches = [];
       for (const group of groups.slice(0, -8)) {
         if (group.some(protectedMessage)) continue;
         if (group[0]?.tool_calls?.some(call => !group.some(item => item.role === "tool" && item.tool_call_id === call.id))) continue;
-        let archived = selected.filter(message => !validIndex(message.aporiaHistoryIndex)).length;
+        let archived = archivedCount;
         const items = group.map((message, index) => ({ id: `${sources.length + index}:${hash(publicMessage(message)).slice(0, 16)}`,
           ...publicMessage(message), human: isHumanMessage(message),
           message_index: validIndex(message.aporiaHistoryIndex) ? message.aporiaHistoryIndex : this.history.length + archived++ }));
-        sources.push(...items);
-        const body = makeBody();
-        if (sources.length > 64 || JSON.stringify(body).length > 90000 ||
-            estimateConversationTokens(body.messages) > Math.min(24000, hard * .7)) {
-          sources.splice(sources.length - items.length);
+        const encoded = JSON.stringify(items);
+        const chars = JSON.stringify(encoded).length;
+        const cost = estimateConversationTokens([{ role: "user", content: encoded }]);
+        if (sources.length + items.length > 64 || usedChars + chars > 90000 || usedTokens + cost > tokenLimit) {
           if (selected.length) break;
           continue; // One oversized old group must not starve all other history.
         }
+        usedChars += chars; usedTokens += cost; archivedCount = archived;
+        batches.push(group.length);
+        sources.push(...items);
         selected.push(...group);
       }
+      let body = makeBody();
+      // Independent estimates can differ at boundaries. Never split a tool batch.
+      while (batches.length && (JSON.stringify(body).length > 90000 || estimateConversationTokens(body.messages) > tokenLimit)) {
+        const n = batches.pop();
+        sources.length -= n; selected.length -= n;
+        body = makeBody();
+      }
       if (!selected.length) break;
-      const body = makeBody();
       const attempt = hash(body);
       if (this.state.attempted === attempt) break;
       this.state.attempted = attempt;

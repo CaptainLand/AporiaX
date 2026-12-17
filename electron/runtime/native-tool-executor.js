@@ -4,6 +4,9 @@ import { runIsolatedVerification } from './isolated-verification.js';
 import { evaluateNumericData } from './numeric-check.js';
 import { readBounded } from './task-acceptance.js';
 import { mutateWorkspaceFiles, prepareFileDeletion } from "./workspace-mutations.js";
+import { createWorkspaceArchive } from './workspace-archive.js';
+import { prepareSafeProcessWorkspace } from '../sandbox-runtime.js';
+import { markToolPreflightFailure, toolPreflightError } from './durable-run.js';
 import { cleanupTemporaryCheck, registerTemporaryCheck, validateTemporaryCheckCreation, prepareTemporaryCheckUpdate, completeTemporaryCheckUpdate } from "./temporary-check-files.js";
 import { readSkillResource, searchSkills } from "../skill-resources.js";
 import { wordImageInfo } from "../word-images.js";
@@ -29,6 +32,7 @@ import { installLanguageServer as defaultInstallLanguageServer } from "./lsp-ins
 import { toWorkspaceRelativePath } from "./workspace-runtime.js";
 import { fileLinkError } from '../file-link-check.js';
 import { getGitHubAuthStatus } from "../workbench/git-setup.js";
+import { agentPresentationKind } from "../workbench/preview-path.js";
 import { NATIVE_FILE_TOOLS, verifyNativeFileTarget, verifyExternalFileTarget, filePathInside, outsideFileAccessEnabled, requiresGuardedFileSearch } from "./file-access-policy.js";
 
 function countExactOccurrences(content, searchText) {
@@ -174,12 +178,20 @@ export function createNativeToolExecutor({
     signal,
     sandboxExecutor,
     sandboxStatus = null,
+    workspaceArchive = null,
+    automaticPreviewAction = null,
+    automaticPreview = false,
+    localHtml = false,
+    permissionDecision = null,
+    sandboxDataDirectory = null,
     dependencyWorkspaceRoot = workspaceRoot,
+    safeDependencySession = null,
     browserRuntime = null,
     webRuntime = null,
     processManager = null,
     lspManager = null,
     workbenchPresent = null,
+    browserPresentationAllowed = true,
     roleTools = null,
     appearanceTools = null,
     skillInstaller = null,
@@ -219,7 +231,14 @@ export function createNativeToolExecutor({
       return { modelResult: await webRuntime.execute(toolName, input, { signal }) };
     }
     if (isBrowserToolName(toolName)) {
+      if (toolName === 'browser_open' && localHtml) {
+        if (!browserRuntime?.openWorkspaceHtml) throw Error('Workspace HTML previews require the desktop workbench.');
+        return { modelResult: await browserRuntime.openWorkspaceHtml(workspaceRoot, input.url.trim()) };
+      }
+      if (toolName === 'browser_open' && automaticPreview && browserRuntime?.openTaskUrl)
+        return { modelResult: await browserRuntime.openTaskUrl(input) };
       if (toolName === 'browser_select' && (!Array.isArray(input.values) || !input.values.length || input.values.length > 30 || input.values.some(value => typeof value !== 'string'))) throw Error('Invalid select values.');
+      if (automaticPreviewAction) return { modelResult: await automaticPreviewAction(input) };
       if (toolName === 'browser_upload') {
         if (input.mode !== undefined && !['input', 'drop'].includes(input.mode)) throw Error('Invalid upload mode.');
         if (!Array.isArray(input.paths) || !input.paths.length || input.paths.length > 8) throw Error('Choose between one and eight workspace files.');
@@ -414,6 +433,8 @@ export function createNativeToolExecutor({
         afterMissing: true, deleted: true, ...calculateLineChanges(beforeContent, "") } };
     }
 
+    let fileMutationCommitted = false;
+    try {
     if (toolName === "write_file") {
       if (
         typeof input.content !== "string" ||
@@ -436,16 +457,19 @@ export function createNativeToolExecutor({
       const temporaryUpdate = created ? null : await prepareTemporaryCheckUpdate(workspaceRoot, input.path, previousContent);
       const lineChanges = calculateLineChanges(previousContent, input.content);
       throwIfAborted(signal);
+      fileMutationCommitted = true;
       await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: created ? null : Buffer.from(previousContent), after: Buffer.from(input.content) }] });
       const temporaryRetained = await completeTemporaryCheckUpdate(temporaryUpdate, input.content);
-      if (input.temporary_self_check === true) await registerTemporaryCheck(workspaceRoot, input.path, input.content);
+      const newRegistration = input.temporary_self_check === true && created;
+      const persistent = newRegistration && await registerTemporaryCheck(workspaceRoot, input.path, input.content);
       return {
         modelResult: {
           path: input.path,
           bytesWritten: Buffer.byteLength(input.content, "utf8"),
           created,
           ...(temporaryUpdate ? { temporarySelfCheck: temporaryRetained, cleanupTool: temporaryRetained ? 'cleanup_temporary_check' : null } : {}),
-          ...(input.temporary_self_check === true ? { temporarySelfCheck: true, cleanupTool: "cleanup_temporary_check" } : {}),
+          ...(newRegistration ? { temporarySelfCheck: true, cleanupTool: "cleanup_temporary_check",
+            cleanupScope: persistent ? "workspace" : "current_run" } : {}),
           ...lineChanges,
         },
         change: {
@@ -464,7 +488,7 @@ export function createNativeToolExecutor({
     if (toolName === 'delete_file') {
       const { filePath, previous, beforeContent, binary, sha256, bytes, fileBacked } = await prepareFileDeletion(workspaceRoot, input, { signal });
       let recovery = null;
-      if (!input.dry_run) recovery = await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: previous, after: null }] });
+      if (!input.dry_run) { fileMutationCommitted = true; recovery = await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: previous, after: null }] }); }
       return { modelResult: { path: input.path, deleted: !input.dry_run, dryRun: Boolean(input.dry_run), bytes, sha256, recoverable: recovery?.status === 'committed' },
         ...(input.dry_run ? {} : { change: { path: input.path, beforeContent, afterContent: '', beforeMissing: false, afterMissing: true, deleted: true, created: false, reverted: false, binary,
           ...(fileBacked ? { source: 'file-deletion', fileSnapshot: { manifestPath: recovery.manifestPath, sha256, bytes }, artifact: { label: '文件快照' }, additions: 0, deletions: 0 } : calculateLineChanges(beforeContent, '')) } }) };
@@ -528,6 +552,7 @@ export function createNativeToolExecutor({
           });
         }
         if (!input.dry_run) {
+          fileMutationCommitted = true;
           await mutateWorkspaceFiles({ workspaceRoot, signal, edits: prepared.map((item) => ({
             path: item.filePath,
             before: item.created ? null : Buffer.from(item.previousContent),
@@ -586,6 +611,7 @@ export function createNativeToolExecutor({
       if (!input.dry_run) {
         const temporaryUpdate = await prepareTemporaryCheckUpdate(workspaceRoot, input.path, previousContent);
         throwIfAborted(signal);
+        fileMutationCommitted = true;
         await mutateWorkspaceFiles({ workspaceRoot, signal, edits: [{ path: filePath, before: Buffer.from(previousContent), after: Buffer.from(nextContent) }] });
         await completeTemporaryCheckUpdate(temporaryUpdate, nextContent);
       }
@@ -611,6 +637,11 @@ export function createNativeToolExecutor({
       };
     }
 
+    } catch (error) {
+      if (!fileMutationCommitted) markToolPreflightFailure(error);
+      throw error;
+    }
+
     if (toolName === "lsp") {
       if (!lspManager) throw new Error("LSP runtime is unavailable for this task.");
       return { modelResult: await lspManager.execute(input) };
@@ -624,6 +655,7 @@ export function createNativeToolExecutor({
       return { modelResult: await runIsolatedVerification({ workspaceRoot, dependencyWorkspaceRoot, input, signal, sandboxStatus }) };
     }
     if (toolName === "run_command") {
+      if (input.timeout_ms !== undefined && (!Number.isSafeInteger(input.timeout_ms) || input.timeout_ms < 1 || input.timeout_ms > 2147483647)) throw Error('Invalid command timeout_ms.');
       if (
         typeof input.command !== "string" ||
         !input.command.trim() ||
@@ -641,12 +673,22 @@ export function createNativeToolExecutor({
       if (!commandDirectoryStats.isDirectory()) {
         throw new Error("The command working directory is not a directory.");
       }
+      if (workspaceArchive) {
+        const timeout = input.timeout_ms == null ? null : AbortSignal.timeout(input.timeout_ms);
+        const archiveSignal = timeout && signal ? AbortSignal.any([signal, timeout]) : timeout || signal;
+        const output = await createWorkspaceArchive({ archive: workspaceArchive, workspaceRoot, cwd: commandDirectory, signal: archiveSignal });
+        return { modelResult: { command: input.command.trim(), cwd: input.cwd || '.', exitCode: 0,
+          stdout: `Created ${output.path} (${output.files} files)`, stderr: '', timedOut: false,
+          backend: 'native-archive', ...output } };
+      }
       const result = await sandboxExecutor({
         command: input.command.trim(),
         workspaceRoot,
         cwd: commandDirectory,
         signal,
         sandboxStatus,
+        timeoutMs: input.timeout_ms ?? null,
+        dependencyWorkspaceRoot,
       });
       return {
         modelResult: {
@@ -666,12 +708,17 @@ export function createNativeToolExecutor({
       if (!(await lstat(commandDirectory)).isDirectory()) {
         throw new Error("The process working directory is not a directory.");
       }
-      return {
-        modelResult: processManager.start({
-          command: input.command.trim(),
-          cwd: commandDirectory,
-        }),
-      };
+      const executionMode = permissionDecision?.backend.mode;
+      let snapshot = null;
+      if (executionMode === 'safe') {
+        try { snapshot = await prepareSafeProcessWorkspace({ workspaceRoot, cwd: commandDirectory, signal, localSandboxBaseDirectory: sandboxDataDirectory,
+          dependencySession: safeDependencySession, dependencyWorkspaceRoot }); }
+        catch (error) { if (error?.name === 'AbortError') throw error; throw toolPreflightError('SAFE_PREVIEW_COPY_FAILED', error.message); }
+      }
+      try {
+        throwIfAborted(signal);
+        return { modelResult: processManager.start({ command: input.command.trim(), cwd: commandDirectory, snapshot, executionMode, projectCwd: commandDirectory }) };
+      } catch (error) { await snapshot?.close().catch(() => {}); throw error; }
     }
 
     if (toolName === "read_process") {
@@ -730,31 +777,53 @@ export function createNativeToolExecutor({
       if (!uniqueFiles.length && !processId && !url && input.show_browser !== true) {
         throw new Error("Specify files, a process, or a browser page to show the user.");
       }
-      const presented = { files: [], processId: null, browser: false, url: "" };
+      const presented = { files: [], processId: null, browser: false, url: "", htmlPreviews: [], linkOnly: [] };
       for (const path of uniqueFiles) {
-        try { await verifyExistingTarget(workspaceRoot, path); }
+        try {
+          const verified = await verifyExistingTarget(workspaceRoot, path);
+          if (!(await lstat(verified)).isFile()) throw new Error("The target is not a file.");
+        }
         catch (error) { throw fileLinkError(error, path); }
         const relativePath = toWorkspaceRelativePath(workspaceRoot, path);
-        workbenchPresent.file?.(relativePath, input.line);
-        presented.files.push(relativePath);
+        const kind = agentPresentationKind(relativePath);
+        if (kind === "browser" && browserPresentationAllowed && workbenchPresent.html) {
+          try {
+            const preview = await workbenchPresent.html(relativePath, { automaticPreview });
+            if (!preview?.url) throw new Error("HTML preview did not open.");
+            presented.browser = true;
+            presented.htmlPreviews.push({ path: relativePath, previewUrl: preview.url, verifiedInteractions: false });
+          } catch (error) {
+            throwIfAborted(signal);
+            presented.linkOnly.push({ path: relativePath, reason: error.message || "HTML preview unavailable." });
+          }
+        } else if (kind === "document" && workbenchPresent.file) {
+          workbenchPresent.file(relativePath, input.line);
+          presented.files.push(relativePath);
+        } else {
+          presented.linkOnly.push({ path: relativePath, reason: kind === "link" ?
+            "Source files are not opened automatically. Return a clickable workspace-relative Markdown link." :
+            "Preview unavailable. Return a clickable workspace-relative Markdown link." });
+        }
       }
       if (processId) {
         const lifecycle = workbenchPresent.process?.(processId);
         if (lifecycle) presented.processLifecycle = lifecycle;
-        presented.processId = processId;
+        if (lifecycle) presented.processId = processId;
       }
-      if (url) {
+      if (!browserPresentationAllowed && (url || input.show_browser === true)) {
+        presented.browserUnavailable = "Browser presentation is disabled by the task policy.";
+      } else if (url) {
         if (!browserRuntime) throw new Error("AporiaX Browser runtime is unavailable.");
-        await browserRuntime.open({ url });
-        presented.browser = true;
+        if (automaticPreview && browserRuntime.openTaskUrl) await browserRuntime.openTaskUrl({ url });
+        else await browserRuntime.open({ url });
+        presented.browser = Boolean(workbenchPresent.browser?.()) || presented.browser;
         presented.url = url;
         presented.previewLifecycle = workbenchPresent.lifecycle?.(url) || { owner: 'external-or-unknown', survivesTask: 'unknown', stoppedByTask: false };
       }
-      if (url || input.show_browser === true) {
-        workbenchPresent.browser?.();
-        presented.browser = true;
+      if (browserPresentationAllowed && !url && input.show_browser === true) {
+        presented.browser = Boolean(workbenchPresent.browser?.()) || presented.browser;
       }
-      return { modelResult: { presented: true, ...presented } };
+      return { modelResult: { presented: Boolean(presented.browser || presented.processId || presented.files.length), ...presented } };
     }
 
     if (toolName === "git_status") {

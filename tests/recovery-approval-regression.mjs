@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { executeDurableTool, withDurableRun } from "../electron/runtime/durable-run.js";
+import { executeDurableTool, withDurableRun, markToolPreflightFailure } from "../electron/runtime/durable-run.js";
+import { approvalSkippedError } from '../electron/runtime/approve-all-policy.js';
 import { createFullAutoApproval } from "../electron/runtime/full-auto-approval.js";
 import { createHarnessTaskRuntime } from "../electron/harness/task-runtime.js";
 import { beginRunJournal, saveRunOperation, getRunRecoveryContext, closeRunJournalStore, findConfirmedRunOperation } from "../electron/run-store.js";
@@ -12,6 +13,26 @@ let clicks = 0;
 const approve = async () => { clicks++; return { approved: true }; };
 const automatic = createFullAutoApproval({ approvalMode: "full-auto", requestApproval: approve });
 const writes = [];
+const handsFree = createFullAutoApproval({approvalMode:'approve-all',requestApproval:()=>assert.fail('Unexpected approval prompt')});
+for (const tool of ['git_log','git_remote_list','github_pr_view','github_pr_checks','github_auth_status',
+  'browser_console','browser_network','verify_numeric_data','list_aporiax_themes','lsp']) {
+  const prior = { tool, state:'confirmed', fingerprint:fingerprint(tool,{}) };
+  await withDurableRun({confirmed:[prior],operation:()=>assert.fail('Read produced mutation receipts')},async()=>{
+    assert.equal(await executeDurableTool(tool,{},async()=>42,handsFree),42,tool);
+  });
+}
+for (const error of [markToolPreflightFailure(Error('locator did not match')),approvalSkippedError('not run')]) {
+  const operations = [];
+  await withDurableRun({operation:async rec=>operations.push(rec.state)},async()=>{
+    await assert.rejects(executeDurableTool('browser_click',{},async()=>{throw error},handsFree));
+    await executeDurableTool('browser_click',{},async()=>({clicked:true}),handsFree);
+    assert.deepEqual(operations,['started','failed','started','confirmed']);
+  });
+}
+await withDurableRun({operation:async()=>{}}, async()=>{
+  await assert.rejects(executeDurableTool('browser_click',{},async()=>{throw Error('lost after sending')},handsFree));
+  await assert.rejects(executeDurableTool('browser_click',{},()=>assert.fail('duplicate click'),handsFree),/RECOVERY_RECONCILIATION_REQUIRED/);
+});
 await withDurableRun({ operation: async (op) => writes.push(op) }, async () => {
   for (let i = 0; i < 100; i++) {
     await executeDurableTool("browser_open", { url: "https://unused.invalid" }, async () => ({ error: "timeout" }), automatic);

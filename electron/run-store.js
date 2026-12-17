@@ -1,18 +1,25 @@
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { createHash, randomUUID } from "node:crypto";
-import { initializeChunkSchema, encodeContext, decodeContext, storeBytes, loadBytes, loadByteRange, digest } from "./context-chunks.js";
+import { initializeChunkSchema, encodeContext, decodeContext, storeBytes, loadBytes, loadByteRange, digest, CapturedRunContext, thawContext, contextMemo } from "./context-chunks.js";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { mkdir, readFile, readdir } from "node:fs/promises";
+import { access, mkdir, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { isReplaySafeNativeTool } from "./runtime/durable-run.js";
+import { normalizeTokenUsage } from "./runtime/token-usage.js";
+import { pruneRunJournalDatabase, rebuildRunJournalDatabase, recoverInterruptedRebuildFiles, shouldRebuildLegacyDatabase } from "./run-store-maintenance.js";
+import { continueWitness } from './runtime/witness-continuation.js';
+import { createWitnessJournalReader, WITNESS_DELTA_EVENT } from './runtime/witness-journal.js';
 
 const RUN_STORE_VERSION = 2;
 const RUN_ID_PATTERN = /^[a-zA-Z0-9._-]{1,100}$/;
 const LEGACY_MIGRATION_KEY = "legacy-jsonl-v1";
 const databases = new Map();
 const openingDatabases = new Map();
+const maintenanceGates = new Map();
 export const RUN_RESULT_MAX_BYTES = 2_000_000;
-const RESULT_PRIORITY_FIELDS = ["status", "error", "replyDelivered", "usage", "cumulativeUsage", "usageHistoryComplete", "content", "deliveryDetails", "runIssues", "summary", "workspace", "risks", "artifacts", "workspaceChanges", "selfCheck", "verification", "persistence", "anchor", "changes", "steps"];
+const RESULT_PRIORITY_FIELDS = ["status", "error", "replyDelivered", "usage", "cumulativeUsage", "usageHistoryComplete", "content", "deliveryDetails", "runIssues", "summary", "workspace", "risks", "artifacts", "workspaceChanges", "selfCheck", "verification", "persistence", "anchor", "changes", "steps", "witness"];
+const publicEventType = type => type === WITNESS_DELTA_EVENT ? 'witness.updated' : type;
 const SECRET_FIELDS = /^(?:api.?key|.*apiKey|password|passphrase|authorization|proxyAuthorization|cookie|setCookie|credentials?|secrets?|clientSecret|accessKey(?:Id)?|secretAccessKey|sessionToken|accessToken|refreshToken|idToken|privateKey|cloudToken|bearerToken|authToken|token)$/i;
 
 // Public task results are data, never live provider/configuration objects. Bound
@@ -129,11 +136,31 @@ function safeJsonParse(value, fallback = null) {
   }
 }
 
+const STATEMENT_CACHE = new WeakMap();
+
+function preparedStatement(database, sql) {
+  let cache = STATEMENT_CACHE.get(database);
+  if (!cache) {
+    cache = new Map();
+    STATEMENT_CACHE.set(database, cache);
+  }
+  let statement = cache.get(sql);
+  if (!statement) {
+    statement = database.prepare(sql);
+    cache.set(sql, statement);
+  }
+  return statement;
+}
+
+export function initializeRunStoreSchema(database) { return initializeSchema(database); }
 function initializeSchema(database) {
+  const isEmpty = Number(database.prepare("PRAGMA page_count").get()?.page_count || 0) === 0;
+  if (isEmpty) database.exec("PRAGMA auto_vacuum = INCREMENTAL;");
   database.exec(`
     PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = FULL;
+    PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA journal_size_limit = 67108864;
     PRAGMA busy_timeout = 5000;
 
     CREATE TABLE IF NOT EXISTS event_store_meta (
@@ -233,12 +260,10 @@ function insertEvent(database, runId, event, { at = null } = {}) {
     ...(event && typeof event === "object" ? event : {}),
   };
   const type = asString(record.type || "unknown", 200) || "unknown";
-  database
-    .prepare(
-      `INSERT INTO run_events (run_id, at, type, payload_json)
-       VALUES (?, ?, ?, ?)`,
-    )
-    .run(runId, timestamp, type, JSON.stringify(record));
+  preparedStatement(
+    database,
+    "INSERT INTO run_events (run_id, at, type, payload_json) VALUES (?, ?, ?, ?)",
+  ).run(runId, timestamp, type, JSON.stringify(record));
   return record;
 }
 
@@ -364,6 +389,7 @@ async function migrateLegacyStore(database, dataDirectory) {
 async function getDatabase(dataDirectory) {
   const directory = String(dataDirectory || "").trim();
   if (!directory) throw new Error("A data directory is required for the run store.");
+  while (maintenanceGates.has(directory)) await maintenanceGates.get(directory).catch(() => {});
   if (databases.has(directory)) return databases.get(directory);
   if (openingDatabases.has(directory)) return openingDatabases.get(directory);
   const opening = openDatabase(directory);
@@ -373,6 +399,7 @@ async function getDatabase(dataDirectory) {
 
 async function openDatabase(directory) {
   await mkdir(directory, { recursive: true });
+  await recoverInterruptedRebuildFiles(getDatabasePath(directory));
   const database = new DatabaseSync(getDatabasePath(directory));
   try {
     initializeSchema(database);
@@ -386,7 +413,7 @@ async function openDatabase(directory) {
 }
 
 export async function closeRunJournalStore(dataDirectory = null) {
-  await Promise.all([...openingDatabases.values()]);
+  await Promise.allSettled([...openingDatabases.values(), ...maintenanceGates.values()]);
   if (dataDirectory != null) {
     const key = String(dataDirectory || "").trim();
     const database = databases.get(key);
@@ -475,8 +502,8 @@ export async function appendRunJournalEvents(dataDirectory, runId, events) {
   try {
     const records = events.map((event) => insertEvent(database, safeRunId, event));
     const last = records.at(-1);
-    database.prepare("UPDATE runs SET updated_at = ?, last_event_type = ? WHERE run_id = ?")
-      .run(last.at, asString(last.type || "unknown", 200), safeRunId);
+    preparedStatement(database, "UPDATE runs SET updated_at = ?, last_event_type = ? WHERE run_id = ?")
+      .run(last.at, asString(publicEventType(last.type) || "unknown", 200), safeRunId);
     database.exec("COMMIT");
     return records;
   } catch (error) {
@@ -487,23 +514,30 @@ export async function appendRunJournalEvents(dataDirectory, runId, events) {
 
 export async function saveRunContext(dataDirectory, runId, scopeId, state) {
   const database = await getDatabase(dataDirectory);
-  const parsed = typeof state === "string" ? JSON.parse(state) : state;
+  const parsed = state instanceof CapturedRunContext ? thawContext(state) : typeof state === "string" ? JSON.parse(state) : state;
   database.exec("BEGIN IMMEDIATE");
   try {
-    const bytes = encodeContext(database, parsed);
-    if (bytes.length > 16_000_000) throw new Error("RUN_CONTEXT_TOO_LARGE: snapshot manifest exceeds 16 MB.");
-    database.prepare("INSERT OR REPLACE INTO run_contexts (run_id, scope_id, updated_at, checksum, payload, format) VALUES (?, ?, ?, ?, ?, 'chunks-v1')")
-      .run(assertRunId(runId), String(scopeId), new Date().toISOString(), digest(bytes), gzipSync(bytes, { level: 1 }));
+    const memo = contextMemo(database);
+    const manifest = encodeContext(database, parsed, memo);
+    const external = manifest.length > 16_000_000;
+    const bytes = external ? Buffer.from(JSON.stringify(storeBytes(database, manifest))) : manifest;
+    preparedStatement(database, "INSERT OR REPLACE INTO run_contexts (run_id, scope_id, updated_at, checksum, payload, format) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(assertRunId(runId), String(scopeId), new Date().toISOString(), digest(bytes), gzipSync(bytes, { level: 1 }), external ? 'chunks-manifest-v2' : 'chunks-v1');
     database.exec("COMMIT");
+    memo.commit();
   } catch (error) { database.exec("ROLLBACK"); throw error; }
 }
 
-function readRunContexts(database, runId) {
+function readRunContexts(database, runId, { includeFileHistory = false } = {}) {
   const result = Object.create(null);
-  for (const row of database.prepare("SELECT scope_id, checksum, payload, format FROM run_contexts WHERE run_id = ?").all(runId)) {
+  // Archives stay in their original run and are not decoded or copied into
+  // every resumed task's working state.
+  for (const row of database.prepare("SELECT scope_id, checksum, payload, format FROM run_contexts WHERE run_id = ? AND (? = 1 OR scope_id NOT GLOB 'responses-file-history:*')")
+    .all(runId, Number(includeFileHistory))) {
     const bytes = gunzipSync(row.payload, { maxOutputLength: 16_000_000 });
     if (createHash("sha256").update(bytes).digest("hex") !== row.checksum) throw new Error("RUN_CONTEXT_CORRUPT");
-    result[row.scope_id] = row.format === "chunks-v1" ? decodeContext(database, bytes) : JSON.parse(bytes.toString("utf8"));
+    result[row.scope_id] = row.format === 'chunks-manifest-v2' ? decodeContext(database, loadBytes(database, JSON.parse(bytes.toString('utf8'))))
+      : row.format === "chunks-v1" ? decodeContext(database, bytes) : JSON.parse(bytes.toString("utf8"));
   }
   return result;
 }
@@ -547,7 +581,7 @@ export async function readRunEvidence(dataDirectory, runId, { result_id, offset 
 
 export async function saveRunCheckpoint(dataDirectory, runId, checkpoint) {
   const database = await getDatabase(dataDirectory);
-  const previous = database.prepare("SELECT payload_json FROM run_checkpoints WHERE run_id = ?").get(assertRunId(runId));
+  const previous = preparedStatement(database, "SELECT payload_json FROM run_checkpoints WHERE run_id = ?").get(assertRunId(runId));
   const snapshot = safeJsonParse(previous?.payload_json, { version: 1, agents: {} });
   snapshot.agents ||= {};
   const scope = String(checkpoint.scopeId || runId);
@@ -555,13 +589,13 @@ export async function saveRunCheckpoint(dataDirectory, runId, checkpoint) {
   if (scope === runId) snapshot.main = snapshot.agents[scope];
   const json = JSON.stringify(snapshot);
   if (Buffer.byteLength(json) > 2_000_000) throw new Error("CHECKPOINT_TOO_LARGE");
-  database.prepare("INSERT OR REPLACE INTO run_checkpoints (run_id, updated_at, payload_json) VALUES (?, ?, ?)")
+  preparedStatement(database, "INSERT OR REPLACE INTO run_checkpoints (run_id, updated_at, payload_json) VALUES (?, ?, ?)")
     .run(assertRunId(runId), new Date().toISOString(), json);
 }
 
 export async function saveRunOperation(dataDirectory, runId, operation) {
   const database = await getDatabase(dataDirectory);
-  database.prepare("INSERT OR REPLACE INTO run_operations (operation_id, run_id, tool, state, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)")
+  preparedStatement(database, "INSERT OR REPLACE INTO run_operations (operation_id, run_id, tool, state, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)")
     .run(operation.operationId, assertRunId(runId), operation.tool, operation.state, new Date().toISOString(), JSON.stringify(operation));
 }
 
@@ -616,9 +650,6 @@ export async function finishRunJournal(dataDirectory, runId, result) {
   const safeRunId = assertRunId(runId);
   const database = await getDatabase(dataDirectory);
   const now = new Date().toISOString();
-  const stored = sanitizeRunResult(result);
-  const status = asString(stored.status || "failed", 100);
-  stored.status = status;
   // The terminal event, metadata and complete result commit together. A retry
   // cannot replace an earlier result or append a second terminal event.
   database.exec("BEGIN IMMEDIATE");
@@ -626,6 +657,10 @@ export async function finishRunJournal(dataDirectory, runId, result) {
     const current = database.prepare("SELECT * FROM runs WHERE run_id = ?").get(safeRunId);
     if (!current) throw new Error(`Unknown run journal: ${safeRunId}`);
     if (!database.prepare("SELECT 1 FROM run_results WHERE run_id = ?").get(safeRunId)) {
+      const witness = result?.witness || readStoredWitness(database, safeRunId).snapshot();
+      const stored = sanitizeRunResult(witness ? { ...result, witness } : result);
+      const status = asString(stored.status || 'failed', 100);
+      stored.status = status;
       database.prepare("INSERT INTO run_results (run_id, completed_at, payload_json) VALUES (?, ?, ?)")
         .run(safeRunId, now, JSON.stringify(stored));
       insertEvent(database, safeRunId, { type: "run.finished", status, changedFiles: stored.changes?.length || 0, at: now });
@@ -664,10 +699,82 @@ export async function listRunRecords(dataDirectory, { runIds, taskId, status, wo
     .all(...values).map(rowToMetadata);
 }
 
+// This read is for the local desktop's own indexed tasks. It neither opens
+// the journal in writer mode nor loads Witness, checkpoints or whole results.
+export async function readRecentDesktopTaskRuns(dataDirectory, taskIds, statuses) {
+  if (!taskIds.length || !statuses.length) return [];
+  const directory = String(dataDirectory || "").trim();
+  if (directory && maintenanceGates.has(directory)) {
+    await maintenanceGates.get(directory).catch(() => {});
+  }
+  const dbPath = getDatabasePath(dataDirectory);
+  try { await access(dbPath); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  const database = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return database.prepare(`
+      WITH ranked AS (
+        SELECT run_id, task_id, completed_at,
+          ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY completed_at DESC, run_id DESC) AS turn_rank
+        FROM runs
+        WHERE completed_at IS NOT NULL
+          AND task_id IN (SELECT value FROM json_each(?))
+          AND status IN (SELECT value FROM json_each(?))
+      ), recent AS (
+        SELECT run_id, completed_at FROM ranked WHERE turn_rank = 1 ORDER BY completed_at DESC, run_id DESC LIMIT 3
+      )
+      SELECT status, runs.completed_at AS ended, workspace_path AS workspacePath, substr(prompt, 1, 1200) AS goal,
+        CASE WHEN status = 'completed' AND json_valid(payload_json)
+          THEN CASE WHEN json_extract(payload_json, '$.replyDelivered') IS NOT 0
+            THEN substr(json_extract(payload_json, '$.content'), 1, 1200) END
+        END AS result
+      FROM recent JOIN runs USING (run_id) LEFT JOIN run_results USING (run_id)
+      ORDER BY runs.completed_at DESC, run_id DESC
+    `).all(JSON.stringify(taskIds), JSON.stringify(statuses));
+  } finally { database.close(); }
+}
+
 export async function readRunResult(dataDirectory, runId) {
   const database = await getDatabase(dataDirectory);
-  const row = database.prepare("SELECT payload_json FROM run_results WHERE run_id = ?").get(assertRunId(runId));
-  return row ? safeJsonParse(row.payload_json) : null;
+  const row = database.prepare(`SELECT rr.payload_json, r.task_id, r.recovery_of_run_id FROM run_results rr
+    JOIN runs r ON r.run_id = rr.run_id WHERE rr.run_id = ?`).get(assertRunId(runId));
+  const result = row ? safeJsonParse(row.payload_json) : null;
+  if (!result) return null;
+  const current = !result.witness || result.resultStorage?.truncated
+    ? readStoredWitness(database, runId).snapshot() || result.witness : result.witness;
+  const previous = row.recovery_of_run_id ? readWitnessHistory(database, row.recovery_of_run_id, row.task_id) : null;
+  const witness = continueWitness(previous, current, runId);
+  return witness && witness !== result.witness ? { ...result, witness: sanitizeRunResult({ witness }).witness } : result;
+}
+
+// Old full snapshots already in the database are still readable and make a
+// convenient seek point. This never rewrites the journal on startup.
+function readStoredWitness(database, runId, before = Number.MAX_SAFE_INTEGER) {
+  const base = database.prepare(`SELECT sequence, payload_json FROM run_events
+    WHERE run_id = ? AND sequence < ? AND type = 'witness.updated' ORDER BY sequence DESC LIMIT 1`).get(runId, before);
+  const reader = createWitnessJournalReader(safeJsonParse(base?.payload_json)?.witness || null);
+  const patches = database.prepare(`SELECT payload_json FROM run_events
+    WHERE run_id = ? AND sequence > ? AND sequence < ? AND type = ? ORDER BY sequence`);
+  for (const row of patches.iterate(runId, base?.sequence || 0, before, WITNESS_DELTA_EVENT))
+    reader.apply(safeJsonParse(row.payload_json)?.witnessDelta);
+  return reader;
+}
+
+function readWitnessHistory(database, runId, taskId) {
+  const rows = database.prepare(`WITH RECURSIVE lineage(run_id, parent_id, depth) AS (
+    SELECT run_id, recovery_of_run_id, 0 FROM runs WHERE run_id = ? AND task_id = ?
+    UNION ALL
+    SELECT r.run_id, r.recovery_of_run_id, l.depth + 1 FROM runs r JOIN lineage l ON r.run_id = l.parent_id
+      WHERE r.task_id = ? AND l.depth < 99
+  ) SELECT l.run_id, json_extract(rr.payload_json, '$.witness') AS witness
+    FROM lineage l LEFT JOIN run_results rr ON rr.run_id = l.run_id ORDER BY l.depth DESC`)
+    .all(runId, taskId, taskId);
+  return rows.reduce((history, row) => continueWitness(history,
+    safeJsonParse(row.witness) || readStoredWitness(database, row.run_id).snapshot(), row.run_id, { recovered: true }), null);
+}
+
+export async function readRunWitnessHistory(dataDirectory, runId, taskId) {
+  return readWitnessHistory(await getDatabase(dataDirectory), assertRunId(runId), String(taskId || ''));
 }
 
 export async function readRunEvents(dataDirectory, runId, { afterSequence = 0, limit = 200, offset = 0 } = {}) {
@@ -679,10 +786,20 @@ export async function readRunEvents(dataDirectory, runId, { afterSequence = 0, l
   const rows = database.prepare("SELECT sequence, at, type, payload_json FROM run_events WHERE run_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ? OFFSET ?")
     .all(safeRunId, after, count + 1, skip);
   const events = [];
+  let reader = null;
   let bytes = 0;
   for (const row of rows.slice(0, count)) {
-    const payload = sanitizeRunResult(safeJsonParse(row.payload_json, {}), { maxBytes: 256_000 });
-    const event = { ...payload, sequence: Number(row.sequence), runId: safeRunId, at: row.at, type: row.type };
+    let stored = safeJsonParse(row.payload_json, {});
+    if (row.type === WITNESS_DELTA_EVENT) {
+      reader ||= readStoredWitness(database, safeRunId, row.sequence);
+      const { witnessDelta, ...envelope } = stored;
+      reader.apply(witnessDelta);
+      stored = { ...envelope, witness: reader.snapshot() };
+    } else if (row.type === 'witness.updated') {
+      reader = createWitnessJournalReader(stored.witness || null);
+    }
+    const payload = sanitizeRunResult(stored, { maxBytes: 256_000 });
+    const event = { ...payload, sequence: Number(row.sequence), runId: safeRunId, at: row.at, type: publicEventType(row.type) };
     const size = Buffer.byteLength(JSON.stringify(event));
     if (events.length && bytes + size > RUN_RESULT_MAX_BYTES) break;
     events.push(event);
@@ -691,20 +808,67 @@ export async function readRunEvents(dataDirectory, runId, { afterSequence = 0, l
   return { runId: safeRunId, events, nextSequence: events.at(-1)?.sequence || after, hasMore: rows.length > events.length };
 }
 
+// Project counts only, directly from the durable attempt events. Reading the
+// bounded Witness snapshot would drop early calls and conflate retries.
+export async function readRunModelUsage(dataDirectory, runId, { taskId, afterSequence = 0, limit = 60 } = {}) {
+  const safeRunId = assertRunId(runId);
+  const after = pageInteger(afterSequence, 0, Number.MAX_SAFE_INTEGER, { allowZero: true });
+  const count = pageInteger(limit, 60, 200);
+  if (typeof taskId !== 'string' || !taskId || taskId.length > 500) throw new Error('A task id is required.');
+  const database = await getDatabase(dataDirectory);
+  const rows = database.prepare(`WITH RECURSIVE lineage(run_id, task_id, parent_id) AS (
+    SELECT run_id, task_id, recovery_of_run_id FROM runs WHERE run_id = ? AND task_id = ?
+    UNION
+    SELECT r.run_id, r.task_id, r.recovery_of_run_id FROM runs r JOIN lineage l ON r.run_id = l.parent_id AND r.task_id = l.task_id
+  ) SELECT e.sequence, e.run_id, e.at, e.type, e.payload_json FROM lineage l JOIN run_events e ON e.run_id = l.run_id
+    WHERE e.sequence > ? AND e.type IN ('response.attempt.completed', 'subagent.response.attempt.completed')
+    ORDER BY e.sequence ASC LIMIT ?`).all(safeRunId, taskId, after, count + 1);
+  const entries = rows.slice(0, count).map(row => {
+    const event = safeJsonParse(row.payload_json, {});
+    const reported = event?.usage;
+    const hasCount = (...keys) => keys.some(key => reported?.[key] != null && reported[key] !== '' &&
+      Number.isSafeInteger(Number(reported[key])) && Number(reported[key]) >= 0);
+    const input = hasCount('prompt_tokens', 'input_tokens', 'promptTokens', 'inputTokens');
+    const output = hasCount('completion_tokens', 'output_tokens', 'completionTokens', 'outputTokens');
+    const usage = input || output ? normalizeTokenUsage(reported) : null;
+    if (usage && !input) usage.prompt_tokens = null;
+    if (usage && !output) usage.completion_tokens = null;
+    const diagnostic = event?.cachePrefix;
+    const countField = name => Number.isSafeInteger(diagnostic?.[name]) && diagnostic[name] >= 0 ? diagnostic[name] : null;
+    const prefixKind = name => ['function_call', 'function_call_output', 'reasoning', 'developer', 'system', 'user', 'assistant', 'image', 'other']
+      .includes(diagnostic?.[name]) ? diagnostic[name] : null;
+    const cachePrefix = diagnostic?.version === 1 &&
+      ['baseline', 'tools_changed', 'settings_changed', 'input_changed', 'input_shortened', 'append_only', 'identical', 'sample_limited'].includes(diagnostic.relation)
+      ? { relation: diagnostic.relation, sharedInputItems: countField('sharedInputItems'), inputItems: countField('inputItems'),
+        previousInputItems: countField('previousInputItems'), firstChangedItem: countField('firstChangedItem'),
+        previousKind: prefixKind('previousKind'), nextKind: prefixKind('nextKind'),
+        toolsChanged: diagnostic.toolsChanged === true, settingsChanged: diagnostic.settingsChanged === true, sampled: diagnostic.sampled === true }
+      : null;
+    return { sequence: row.sequence, at: row.at, inherited: row.run_id !== safeRunId,
+      actor: row.type.startsWith('subagent.') ? 'subagent' : 'main',
+      status: event.status === 'completed' ? 'completed' : event.status === 'failed' ? 'failed' : 'unknown',
+      attempt: Number.isSafeInteger(event.attempt) && event.attempt > 0 ? event.attempt : null, usage,
+      ...(cachePrefix ? { cachePrefix } : {}) };
+  });
+  return { entries, nextSequence: entries.at(-1)?.sequence ?? after, hasMore: rows.length > count };
+}
+
 export async function listRecoverableRuns(dataDirectory) {
   const database = await getDatabase(dataDirectory);
   return database
     .prepare(
-      `SELECT * FROM runs
+      `SELECT recent.*, CASE WHEN json_valid(rr.payload_json) THEN substr(json_extract(rr.payload_json, '$.content'),1,4096) END AS excerpt
+       FROM (SELECT * FROM runs
        WHERE (status IN ('running', 'paused') OR
          (status IN ('failed', 'interrupted', 'blocked', 'partial', 'needs_input') AND
            (EXISTS (SELECT 1 FROM run_checkpoints WHERE run_checkpoints.run_id = runs.run_id) OR
             EXISTS (SELECT 1 FROM run_operations WHERE run_operations.run_id = runs.run_id))))
          AND recovered_at IS NULL AND resumed_by_run_id = ''
-       ORDER BY started_at ASC`,
+       ORDER BY updated_at DESC LIMIT 300) recent
+       LEFT JOIN run_results rr ON rr.run_id = recent.run_id ORDER BY recent.started_at ASC`,
     )
     .all()
-    .map(rowToMetadata);
+    .map(row => ({ ...rowToMetadata(row), ...(typeof row.excerpt === "string" && row.excerpt ? { resultContent: row.excerpt } : {}) }));
 }
 
 export async function findConfirmedRunOperation(dataDirectory, runId, fingerprint) {
@@ -726,7 +890,7 @@ export async function findConfirmedRunOperation(dataDirectory, runId, fingerprin
     recoveredFrom: operation.operationId };
 }
 
-export async function getRunRecoveryContext(dataDirectory, runId) {
+export async function getRunRecoveryContext(dataDirectory, runId, options) {
   const safeRunId = assertRunId(runId);
   const database = await getDatabase(dataDirectory);
   const metadata = rowToMetadata(
@@ -757,7 +921,7 @@ export async function getRunRecoveryContext(dataDirectory, runId) {
     .filter(Boolean)
     .map((event) => ({
       at: event.at || event.timestamp || null,
-      type: event.type || "unknown",
+      type: publicEventType(event.type) || "unknown",
       tool: event.tool || null,
       path: event.path || null,
       command: event.command || null,
@@ -771,7 +935,7 @@ export async function getRunRecoveryContext(dataDirectory, runId) {
     }));
   return {
     checkpoint: checkpointRow ? { ...safeJsonParse(checkpointRow.payload_json, {}), savedAt: checkpointRow.updated_at } : null,
-    contexts: readRunContexts(database, safeRunId),
+    contexts: readRunContexts(database, safeRunId, options),
     operations,
     unresolvedOperations,
     runId: metadata.runId,
@@ -819,6 +983,134 @@ export async function acknowledgeRecoverableRun(dataDirectory, runId) {
   });
 }
 
+function serializableMaintenanceOptions(options = {}, allowRebuild = true) {
+  const out = { allowRebuild };
+  const keys = [
+    "now", "completedContextGraceMs", "retainUnacknowledgedMs", "retainOperationsMs",
+    "retainEventsMs", "retainResultsMs", "maxRetainedEventRuns", "maxRetainedResults",
+    "keepRunIds", "rebuildMinFreeBytes", "rebuildFreeRatio",
+    "rebuildForceFreeBytes", "minFreeDiskBytes",
+  ];
+  for (const key of keys) {
+    if (options[key] !== undefined) out[key] = options[key];
+  }
+  return out;
+}
+
+function resolveMaintenanceWorkerUrl() {
+  const url = new URL("./run-store-maintenance-worker.js", import.meta.url);
+  if (url.protocol === "file:" && url.pathname.includes("app.asar/")) {
+    return new URL(url.href.replace("app.asar/", "app.asar.unpacked/"));
+  }
+  return url;
+}
+
+function isWorkerBootstrapError(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return (
+    ["ERR_MODULE_NOT_FOUND", "ENOENT", "ERR_WORKER_UNSUPPORTED_EXTENSION", "ERR_WORKER_INVALID_EXEC_ARGV"].includes(code) ||
+    /Cannot find (?:module|package)|app\.asar/i.test(message)
+  );
+}
+
+function runMaintenanceInWorker({ dataDirectory, dbPath, options }) {
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      // Omit execArgv so Node inherits only worker-safe flags (including --experimental-sqlite)
+      // and never throws ERR_WORKER_INVALID_EXEC_ARGV on host flags like --max-old-space-size.
+      worker = new Worker(resolveMaintenanceWorkerUrl(), {
+        workerData: { dataDirectory, dbPath, options },
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const done = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      fn(value);
+    };
+    worker.once("message", (msg) => {
+      if (msg?.ok) done(resolve, msg.result);
+      else {
+        const err = new Error(msg?.error?.message || "Run store maintenance worker failed.");
+        if (msg?.error?.code) err.code = msg.error.code;
+        done(reject, err);
+      }
+    });
+    worker.once("error", (error) => done(reject, error));
+    worker.once("exit", (code) => {
+      if (!settled) done(reject, new Error(`Run store maintenance worker exited unexpectedly (${code}).`));
+    });
+  });
+}
+
+async function runMaintenanceInProcess({ directory, dbPath, options, allowRebuild }) {
+  const database = databases.get(directory) || (await openDatabase(directory));
+  const pruned = pruneRunJournalDatabase(database, options);
+  let rebuild = null;
+  if (allowRebuild && shouldRebuildLegacyDatabase(pruned.metrics, options)) {
+    try { database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
+    databases.delete(directory);
+    database.close();
+    rebuild = await rebuildRunJournalDatabase({
+      dataDirectory: directory,
+      dbPath,
+      initializeSchema,
+      liveBytes: pruned.metrics.liveBytes,
+      minFreeDiskBytes: options.minFreeDiskBytes,
+    });
+  }
+  return { ...pruned, rebuild, executedInWorker: false };
+}
+
+export async function maintainRunJournalStore(dataDirectory, options = {}) {
+  const directory = String(dataDirectory || "").trim();
+  if (!directory) throw new Error("A data directory is required for the run store.");
+  const dbPath = getDatabasePath(directory);
+  if (maintenanceGates.has(directory)) return maintenanceGates.get(directory);
+  const task = (async () => {
+    try { await access(dbPath); }
+    catch (error) { if (error?.code === "ENOENT") return { skipped: true, reason: "missing-database" }; throw error; }
+    if (openingDatabases.has(directory)) await openingDatabases.get(directory).catch(() => {});
+    if (typeof options.canMaintain === "function" && !options.canMaintain()) {
+      return { skipped: true, reason: "active-runs" };
+    }
+    const allowRebuild = options.allowRebuild !== false && (!options.canRebuild || Boolean(options.canRebuild()));
+    if (options.useWorker === false) {
+      return runMaintenanceInProcess({ directory, dbPath, options, allowRebuild });
+    }
+    // Close main-thread SQLite handle while holding maintenanceGates so the
+    // Worker thread owns exclusive file/swap access without blocking main event loop.
+    const openHandle = databases.get(directory);
+    if (openHandle) {
+      try { openHandle.exec("PRAGMA wal_checkpoint(PASSIVE);"); } catch {}
+      databases.delete(directory);
+      openHandle.close();
+    }
+    try {
+      const result = await runMaintenanceInWorker({
+        dataDirectory: directory,
+        dbPath,
+        options: serializableMaintenanceOptions(options, allowRebuild),
+      });
+      return { ...result, executedInWorker: true };
+    } catch (error) {
+      // Never silently disable maintenance in packaged/restricted runtimes where Worker bootstrap fails.
+      if (isWorkerBootstrapError(error)) {
+        return runMaintenanceInProcess({ directory, dbPath, options, allowRebuild });
+      }
+      throw error;
+    }
+  })();
+  maintenanceGates.set(directory, task);
+  try { return await task; }
+  finally { if (maintenanceGates.get(directory) === task) maintenanceGates.delete(directory); }
+}
+
 export async function runJournalStats(dataDirectory) {
   const database = await getDatabase(dataDirectory);
   const runCount = Number(database.prepare("SELECT COUNT(*) AS count FROM runs").get()?.count || 0);
@@ -835,12 +1127,14 @@ export async function runJournalStats(dataDirectory) {
 export async function readClarificationLedger(dataDirectory, key) {
   const database = await getDatabase(dataDirectory);
   const row = database.prepare("SELECT payload_json FROM user_clarifications WHERE scope_key=?").get(key);
-  return row ? JSON.parse(row.payload_json) : null;
+  if (!row) return null;
+  const { retentionUpdatedAt, ...ledger } = JSON.parse(row.payload_json);
+  return ledger;
 }
 export async function writeClarificationLedger(dataDirectory, key, state, revision) {
   if (!/^[a-f0-9]{64}$/.test(key) || state.revision !== revision + 1) throw new Error("CLARIFICATION_LEDGER_INVALID");
   const database = await getDatabase(dataDirectory);
-  const payload = JSON.stringify(state);
+  const payload = JSON.stringify({ ...state, retentionUpdatedAt: new Date().toISOString() });
   const result = revision === 0
     ? database.prepare("INSERT OR IGNORE INTO user_clarifications(scope_key,revision,payload_json) VALUES(?,?,?)").run(key, state.revision, payload)
     : database.prepare("UPDATE user_clarifications SET revision=?,payload_json=? WHERE scope_key=? AND revision=?").run(state.revision, payload, key, revision);

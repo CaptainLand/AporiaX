@@ -9,10 +9,9 @@ import { createFrozenBrowserMentionReader } from "./workbench/mention-snapshots.
 import { registerBlobScheme } from "./blob-protocol.js";
 
 registerBlobScheme();
-import "./account/register-desktop-account-ipc.js";
 import { installDesktopBackground } from "./desktop-background.js";
-import { installAppUpdate } from "./app-update.js";
-import { showApprovalToast, showClarificationToast, closeClarificationToast } from "./approval-toast.js";
+import { installDesktopPet } from "./desktop-pet/index.js";
+import { approvalToastApprovalId, closeApprovalToast, showApprovalToast, showClarificationToast, closeClarificationToast } from "./approval-toast.js";
 import { createHarnessKernel } from "./harness/kernel.js";
 import { isNetworkToolName } from './runtime/web-tools.js';
 import { createHarnessCoreServer } from "./harness/core-server.js";
@@ -32,7 +31,7 @@ import {
   TOOL_DEFINITIONS,
   TOOL_RISKS,
 } from "./runtime/native-tool-catalog.js";
-import { prepareVisionProxyRequest, getCloudVisionCapability, describeBrowserScreenshot } from "./vision-proxy.js";
+import { prepareVisionProxyRequest, describeBrowserScreenshot } from "./vision-proxy.js";
 import { configureBrowserVisionProxy } from './runtime/browser-evidence.js';
 configureBrowserVisionProxy(describeBrowserScreenshot);
 import { exposeVisionProxyCapabilities } from "./vision-proxy-core.js";
@@ -71,13 +70,10 @@ handleTrustedIpc(ipcMain, "core:library:verify-skill", (_event, request = {}) =>
 
 const desktopBackground = installDesktopBackground();
 const externalActivity = createControlActivityTracker();
-const desktopRuns = () => [...externalActivity.combined(kernel?.taskRuntime?.listActiveRuns() || []), ...(desktopMainForMembers?.listDesktopMemberRuns() || [])];
-let desktopMainForMembers = null;
-installAppUpdate({
-  getActiveRunCount: () => desktopRuns().length,
-});
+const desktopRuns = () => externalActivity.combined(kernel?.taskRuntime?.listActiveRuns() || []);
 const activeRunMetadata = new Map();
 let kernel = null;
+let desktopPet = null;
 
 function nativeToolDescriptors() {
   return TOOL_DEFINITIONS.map((definition) => {
@@ -211,10 +207,7 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
   if (channel === "providers:list") {
     return nativeHandle(channel, async (...args) => {
       const records = await listener(...args);
-      const cloud = records.some((provider) => provider.id === "aporia-cloud");
-      const visionCapability = cloud ? await getCloudVisionCapability() : null;
-      return exposeVisionProxyCapabilities(records.map((provider) => provider.id === "aporia-cloud"
-        ? { ...provider, visionCapability } : provider));
+      return exposeVisionProxyCapabilities(records);
     });
   }
   if (channel === "harness:steer") {
@@ -266,6 +259,7 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
   if (channel !== "harness:run") return nativeHandle(channel, listener);
   return nativeHandle(channel, async (event, request) => {
     assertTrustedIpcSender(event);
+    const clientId = String(event.sender.id);
     const roleDefaults = (await roleSettingsStore(app.getPath('userData'))).snapshot();
     const settings = effectiveRoleSettings(roleDefaults, { ...request?.professionalRoles,
       builderLimit: request?.professionalRoles?.builderLimit ?? request?.builderLimit ?? roleDefaults.builderLimit });
@@ -279,6 +273,8 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
         workspacePath,
         taskId: request?.taskId || null,
         assistantId: request?.assistantId || null,
+        taskTitle: request?.taskTitle,
+        goal: request?.prompt,
       });
     }
     try {
@@ -286,6 +282,12 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
       return await runWithAgentBudget(budget, {}, () =>
         listener(event, preparedRequest),
       );
+    } catch (error) {
+      if (runId && !kernel?.taskRuntime?.getActiveRun(runId)) {
+        desktopPet?.noticeResult({ runId, taskId: request?.taskId, clientId,
+          result: { status: "failed", replyDelivered: false } });
+      }
+      throw error;
     } finally {
       activeRunMetadata.delete(runId);
       desktopBackground.runFinished(runId);
@@ -294,8 +296,6 @@ ipcMain.handle = function budgetAwareHandle(channel, listener) {
 };
 
 const desktopMain = await import("./main.js");
-desktopMainForMembers = desktopMain;
-app.on('aporiax:member-activity', () => desktopBackground.refresh());
 ipcMain.handle = originalHandle;
 
 kernel = createHarnessKernel({
@@ -303,6 +303,15 @@ kernel = createHarnessKernel({
   taskRuntime: desktopMain.harnessTaskRuntime,
 });
 setDefaultHarnessEventBus(kernel.events);
+desktopPet = installDesktopPet({
+  runtime: desktopMain.harnessTaskRuntime, events: kernel.events,
+  getWindowAppearance: desktopMain.getDesktopWindowAppearance,
+  getMainWindow: desktopMain.getDesktopMainWindow,
+  getRunMetadata: runId => activeRunMetadata.get(runId),
+  openTask: desktopMain.focusTask,
+  resolveProvider: desktopMain.resolveProvider,
+  knowledgeDirectory: desktopMain.getProjectUnderstandingDirectory,
+});
 desktopMain.setDesktopExternalRunSource(() => externalActivity.listRuns());
 desktopBackground.setRunSource(desktopRuns);
 desktopMain.harnessTaskRuntime.subscribeActiveRuns(() => desktopBackground.refresh());
@@ -342,7 +351,7 @@ kernel.events.on("approval.required", (event) => {
   showApprovalToast({
     approval,
     theme: desktopMain.getDesktopWindowTheme?.() || "light",
-    onDecide: (approved) => {
+    onDecide: (approved, scope) => {
       if (approved && approval.kind === 'agent-role-change') {
         // The compact toast cannot show the full role diff. Open the review
         // surface instead of granting a hidden persistent settings change.
@@ -356,7 +365,7 @@ kernel.events.on("approval.required", (event) => {
       }
       const accepted = desktopMain.harnessTaskRuntime.respondApproval(event.runId, approval.id, {
         approved,
-        scope: "once",
+        scope,
       });
       if (!accepted) return;
       const window = desktopMain.getDesktopMainWindow?.();
@@ -371,6 +380,9 @@ kernel.events.on("approval.required", (event) => {
       }
     },
   });
+});
+kernel.events.on('approval.resolved', event => {
+  if (event.approval?.id && event.approval.id === approvalToastApprovalId()) closeApprovalToast();
 });
 desktopMain.harnessTaskRuntime.setTaskStarter(async (request, context = {}) => {
   const budget = planAgentBudget(request || {});

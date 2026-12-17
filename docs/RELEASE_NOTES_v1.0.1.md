@@ -14,7 +14,7 @@ Windows x64 · 2026-10-15
 
 Windows 安装包仍未做可信代码签名。可核对 Release 的 SHA-256 文件；便携版手动换包。Cloud 后端、计费和最低客户端版本不变。
 
-官网：[aporiax.cloud](https://aporiax.cloud) · [GitHub Release](https://github.com/CaptainLand/AporiaX/releases/tag/v1.0.1)
+项目：[主页](https://captainland.github.io/AporiaX_web/) · [GitHub Release](https://github.com/CaptainLand/AporiaX/releases/tag/v1.0.1)
 
 ## English
 

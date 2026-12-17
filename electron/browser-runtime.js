@@ -16,11 +16,11 @@ export const BROWSER_TOOL_DEFINITIONS = [
     function: {
       name: "browser_open",
       description:
-        "Open an http/https page in AporiaX's isolated browser session and return a compact DOM/accessibility snapshot. Use this for local dev servers and web research that requires interaction.",
+        "Open a URL or workspace HTML and return a DOM snapshot. For automatic interaction use the HTML path (private preview) or a loopback server started in this run.",
       parameters: {
         type: "object",
         properties: {
-          url: { type: "string", description: "Absolute http or https URL." },
+          url: { type: "string", description: "Absolute HTTP(S) URL or workspace-relative HTML path." },
           wait_until: {
             type: "string",
             enum: ["commit", "domcontentloaded", "load", "networkidle"],
@@ -264,6 +264,8 @@ export class AporiaXBrowserRuntime {
 
   async #ensurePage() {
     if (this.active) return this.#page;
+    await this.#context?.close().catch(() => {});
+    this.#context = null;
     await this.#launchBrowser();
     this.#context = await this.#browser.newContext({
       acceptDownloads: false,

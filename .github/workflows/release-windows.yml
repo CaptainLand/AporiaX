@@ -1,102 +1,29 @@
-name: Release Windows
-
-on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing release tag
-        required: true
-      prerelease:
-        description: Publish to the opt-in preview channel (stable updater ignores prereleases)
-        type: boolean
-        default: false
-        required: true
-
+name: Verify Windows Local package
+on: workflow_dispatch
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  build-and-publish:
+  package:
     runs-on: windows-latest
     timeout-minutes: 30
-
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ inputs.tag }}
-          fetch-depth: 0
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@v4
         with:
-          node-version: 22.12.0
+          node-version: 22
           cache: npm
-
-      - name: Verify release source and version
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: node scripts/verify-release-source.mjs
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Verify runtime
-        run: npm run test:runtime
-
-      - name: Verify P0 models
-        run: npm run test:p0
-
-      - name: Verify approval and Builder recovery
-        run: npm run test:critical-reliability
-
-      - name: Verify context and extension recovery
-        run: npm run test:context-reliability
-
-      - name: Verify durable reliability and release invariants
-        run: npm run test:reliability-batch3
-
-      - name: Verify audit and 0.9.7 regressions
-        run: npm run test:audit-suite
-
-      - name: Verify OCR, browser and real Electron behavior
-        run: npm run test:0.9.7
-
-      - name: Build verified Windows packages
-        run: npm run dist:win
-
-      - name: Verify production-origin document and terminal workflow
-        run: node scripts/run-desktop-checks.mjs
-
-      - name: Verify packaged source, binaries and update hashes
-        run: node scripts/verify-windows-release.mjs release
-
-      - name: Upload packages and publish release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          RELEASE_REPOSITORY: ${{ github.repository }}
-          RELEASE_PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          $tag = $env:RELEASE_TAG
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $notes = "docs/RELEASE_NOTES_$tag.md"
-          if (-not (Test-Path -LiteralPath $notes)) {
-            throw "Release notes not found: $notes"
-          }
-          gh release upload $tag `
-            "release/AporiaX-Setup-$version-x64.exe" `
-            "release/AporiaX-Setup-$version-x64.exe.blockmap" `
-            "release/latest.yml" `
-            "release/SHA256SUMS-$version.txt" `
-            --repo $env:RELEASE_REPOSITORY
-          if ($LASTEXITCODE -ne 0) { throw "Release asset upload failed; release was not published." }
-          $title = if ($env:RELEASE_PRERELEASE -eq "true") { "AporiaX $tag — Preview" } else { "AporiaX $version" }
-          gh release edit $tag `
-            --repo $env:RELEASE_REPOSITORY `
-            --title $title `
-            --notes-file $notes `
-            --prerelease=$env:RELEASE_PRERELEASE `
-            --draft=false
-          if ($LASTEXITCODE -ne 0) { throw "Release publication failed." }
+      - run: npm ci
+      - run: npm test
+      - run: npm run dist:win
+      - run: node scripts/verify-windows-release.mjs release
+      - run: npm run test:package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aporiax-local
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+            release/SHA256SUMS-*.txt

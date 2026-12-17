@@ -9,10 +9,13 @@ export async function createControlStore(directory) {
   const database = new DatabaseSync(path);
   try {
   await protectPrivatePath(path);
+  const isEmpty = Number(database.prepare("PRAGMA page_count").get()?.page_count || 0) === 0;
+  if (isEmpty) database.exec("PRAGMA auto_vacuum = INCREMENTAL;");
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     PRAGMA foreign_keys = ON;
+    PRAGMA journal_size_limit = 33554432;
     PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS clients (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
@@ -94,6 +97,34 @@ export async function createControlStore(directory) {
     putArtifact(artifact) { database.prepare("INSERT OR REPLACE INTO artifacts VALUES (?,?,?)").run(artifact.id, artifact.runId, JSON.stringify(artifact)); return artifact; },
     artifact: id => byId("artifacts", id),
     artifacts(runId) { return database.prepare("SELECT value FROM artifacts WHERE run_id=? ORDER BY rowid").all(runId).map(row => parse(row.value)); },
+    prune({ now = Date.now(), retainMs = 30 * 24 * 60 * 60 * 1000, maxRuns = 200 } = {}) {
+      const cutoff = new Date(now - retainMs).toISOString();
+      const terminal = "('completed','failed','cancelled','interrupted','partial','blocked')";
+      database.exec("BEGIN IMMEDIATE");
+      let deletedRuns = 0;
+      try {
+        const ids = database.prepare(`
+          SELECT id FROM runs
+          WHERE status IN ${terminal}
+            AND (created_at <= ? OR id NOT IN (SELECT id FROM runs ORDER BY rowid DESC LIMIT ?))
+        `).all(cutoff, maxRuns).map(row => row.id);
+        if (ids.length) {
+          const json = JSON.stringify(ids);
+          database.prepare("DELETE FROM events WHERE run_id IN (SELECT value FROM json_each(?))").run(json);
+          database.prepare("DELETE FROM artifacts WHERE run_id IN (SELECT value FROM json_each(?))").run(json);
+          deletedRuns = Number(database.prepare("DELETE FROM runs WHERE id IN (SELECT value FROM json_each(?))").run(json)?.changes || 0);
+        }
+        database.exec("COMMIT");
+      } catch (error) {
+        database.exec("ROLLBACK");
+        throw error;
+      }
+      if (deletedRuns > 0) {
+        try { database.exec("PRAGMA incremental_vacuum;"); } catch {}
+        try { database.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
+      }
+      return { deletedRuns };
+    },
     close() { database.close(); },
   };
 }

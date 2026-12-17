@@ -53,7 +53,7 @@ export function createMemberJobs({ dataDirectory, loadRoles, resolveProvider, ex
     if (roomId !== 'group' && roomId !== `role:${roleId}`) throw new Error('只能在该成员的私聊或工作群中派发。');
     const settings = await loadRoles();
     if (settings.error) throw new Error(settings.error);
-    const role = roleId === 'main' ? { id: 'main', name: 'AporiaX', template: 'main', enabled: true, description: '独立处理用户交办的工作', instructions: '', tools: null, maxRequests: 24, maxRounds: 12 }
+    const role = roleId === 'main' ? { id: 'main', name: 'AporiaX', template: 'main', enabled: true, description: '独立处理用户交办的工作', instructions: '', tools: null, maxRequests: null, maxRounds: null }
       : settings.profiles.find(role => role.id === roleId && role.enabled);
     if (!role) throw new Error('成员已删除或停用。');
     const provider = await resolveProvider(providerId);
@@ -109,7 +109,11 @@ export function createMemberJobs({ dataDirectory, loadRoles, resolveProvider, ex
         const role = await validateSelection(input.roleId, input.providerId, input.modelId, roomId);
         const workspaceIdentity = await memberWorkspaceIdentity(scope.context.workspacePath);
         return transaction(key, async store => {
-          if (store.jobs.length >= 500) throw new Error('成员任务记录已达上限，请先整理历史记录。');
+          const delivered = store.jobs.filter(job => job.reported && TERMINAL.has(job.status))
+            .sort((a,b) => Date.parse(b.completedAt) - Date.parse(a.completedAt));
+          const expired = new Set(delivered.filter((job,i) => i >= 400 || Date.parse(job.completedAt) < Date.now() - 30 * 86400000));
+          if (expired.size) store.jobs = store.jobs.filter(job => !expired.has(job));
+          if (store.jobs.length >= 500 && !delivered.length) throw new Error('成员任务中有大量未交付记录，请先处理待确认任务。');
           const id = randomUUID();
           const job = { id, runId: `member-${id}`, taskId: `member-task-${id}`, origin: 'team-member', projectKey: key, roomId,
             contextTaskId: scope.context.id, workspacePath: scope.context.workspacePath, roleId: role.id, roleName: role.name, role,

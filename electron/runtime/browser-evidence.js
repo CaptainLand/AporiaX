@@ -4,6 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 const images = new Map();
 let proxy = null;
 export function configureBrowserVisionProxy(handler) { proxy = handler; }
+export function browserVisionGuidance(supportsImages, providerId) {
+  if (supportsImages) return 'Native vision: assess layout and colors from received screenshots, not file paths.';
+  if (proxy && providerId !== 'aporia-cloud') return 'Text model: screenshots may return a vision proxy observation. Attribute it; never claim direct sight.';
+  return 'No screenshot vision route. Report measured DOM/style facts, not an unseen visual assessment.';
+}
 export const BROWSER_CAPABILITIES = Object.freeze({ schemaVersion: 2, snapshot: 'text-and-controls',
   screenshot: 'image-evidence', select: true, upload: true, drop: 'synthetic-file-drop', arbitraryJavaScript: false });
 
@@ -15,7 +20,14 @@ export function registerBrowserScreenshot(bytes, metadata = {}) {
   if (bytes.length > 8 * 1024 * 1024 || width * height > 16_000_000) return { ...evidence,
     imageAvailable: false, reason: 'Screenshot too large for model input; capture the viewport instead.' };
   images.set(id, { dataUrl: `data:image/png;base64,${bytes.toString('base64')}`, evidence });
-  while (images.size > 12) images.delete(images.keys().next().value);
+  // Keep pixels briefly for vision fallback, bounded by encoded bytes as well as count.
+  let total = 0;
+  for (const [key, image] of [...images].reverse()) {
+    total += image.dataUrl.length;
+    if (total > 24 * 1024 * 1024 || images.size > 12 && key === images.keys().next().value) images.delete(key);
+  }
+  const expiry = setTimeout(() => images.delete(id), 120_000);
+  expiry.unref?.();
   return { ...evidence, imageAvailable: true };
 }
 
@@ -51,6 +63,4 @@ export async function appendBrowserVisualEvidence(conversation, { supportsImages
     }
     conversation.push({ role: 'user', aporiaSource: 'harness', aporiaBrowserEvidence: [evidence.id], content });
   }
-  const visual = conversation.filter(message => message.aporiaBrowserEvidence && Array.isArray(message.content));
-  for (const message of visual.slice(0, -4)) message.content = message.content.filter(part => part.type === 'text').map(part => part.text).join('\n') + '\n[Earlier image omitted from active context; recapture for a new visual judgment.]';
 }

@@ -1,10 +1,21 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { captureContext } from '../context-chunks.js';
 
 const storage = new AsyncLocalStorage();
+const noEffects = Symbol('tool stopped before side effects');
+export function toolPreflightError(code, message) {
+  return Object.assign(new Error(`${code}: ${message}`), { code, retryable: false, [noEffects]: true });
+}
+export function markToolPreflightFailure(error) {
+  if (error instanceof Error && Object.isExtensible(error)) error[noEffects] = true;
+  return error;
+}
 export const withDurableRun = (context, fn) => storage.run(context, fn);
 export const runtimeRequestTrace = () => storage.getStore()?.requestTrace || {};
+export const runtimeTemporaryRegistry = () => storage.getStore()?.temporaryRegistry || null;
+export const runtimeEventBus = () => storage.getStore()?.getEventBus?.() || storage.getStore()?.eventBus || null;
 export const runtimeRunControl = () => storage.getStore()?.control || null;
 // Shared by async child workers, never by unrelated runs or accounts.
 export function runtimeRunState(key, initialize) {
@@ -29,19 +40,38 @@ export const runtimeEvidenceStore = () => storage.getStore()?.evidenceStore || n
 export async function saveRuntimeCheckpoint(checkpoint) {
   await storage.getStore()?.checkpoint?.(checkpoint);
 }
-export async function saveRuntimeContext(scopeId, state) {
+export async function saveRuntimeContext(scopeId, state, { optional = false } = {}) {
   const context = storage.getStore();
-  if (!context?.context) return;
-  const snapshot = JSON.stringify(state);
+  if (!context?.context) return optional ? false : undefined;
   const previous = context.contextGate || Promise.resolve();
+  if (optional) {
+    const archive = previous.then(async () => {
+      try {
+        const snapshot = context.compactSnapshots ? captureContext(state) : JSON.stringify(state);
+        await context.context(scopeId, snapshot);
+        return true;
+      } catch { return false; } // A failed optional archive must not poison the main checkpoint queue.
+    });
+    context.contextGate = archive;
+    return archive;
+  }
+  const snapshot = context.compactSnapshots ? captureContext(state) : JSON.stringify(state);
   context.contextGate = previous.then(() => context.context(scopeId, snapshot));
   await context.contextGate;
 }
+export const archiveRuntimeContext = (scopeId, state) => saveRuntimeContext(scopeId, state, { optional: true });
+export const runtimeHasUnsettledMainOperations = () => storage.getStore()?.unresolved?.some(
+  operation => !operation.scope || operation.scope === 'main') === true;
 // Unknown tools, MCP calls and process tools are conservatively effectful.
-const READ_ONLY = new Set(["search_skills", "read_skill_resource", "read_file", "read_external_file", "list_directory", "search_text", "find_files", "git_status", "git_diff", "inspect_office_file", "browser_snapshot", "browser_screenshot", "read_process", "wait_process", "present_to_user", "read_conversation_history", "mcp_search_tools", "mcp_read_result", "task_brief", "replan_strategy"]);
+const READ_ONLY = new Set(["search_skills", "read_skill_resource", "read_file", "read_external_file", "list_directory", "search_text", "find_files", "git_status", "git_diff", "inspect_office_file", "browser_snapshot", "browser_screenshot", "read_process", "wait_process", "present_to_user", "read_conversation_history", "read_delegation_context", "mcp_search_tools", "mcp_read_result", "task_brief", "replan_strategy"]);
 READ_ONLY.add('list_agent_roles');
 READ_ONLY.add('web_search');
 READ_ONLY.add('web_fetch');
+// Keep pure queries out of the replay ledger. These describe state at the
+// time of the call, so a previous receipt cannot answer a new query.
+for (const name of ['git_log', 'git_remote_list', 'github_pr_view', 'github_pr_checks',
+  'github_auth_status', 'browser_console', 'browser_network', 'verify_numeric_data',
+  'list_aporiax_themes', 'lsp']) READ_ONLY.add(name);
 export const isReadOnlyNativeTool = (name) => READ_ONLY.has(name);
 function stableInput(value) {
   if (Array.isArray(value)) return value.map(stableInput);
@@ -114,10 +144,11 @@ async function reconcile(context, tool, input, fingerprint, requestApproval, sco
     context.confirmed = (context.confirmed || []).filter((op) => !matches.includes(op));
   } finally { release(); }
 }
-export async function executeDurableTool(tool, input, execute, requestApproval, { scope = null } = {}) {
+export async function executeDurableTool(tool, input, execute, requestApproval, { scope = null, readOnlyMcp = false } = {}) {
   const context = storage.getStore();
   await context?.control?.waitIfPaused(context.signal);
-  if (!context || READ_ONLY.has(tool)) return execute();
+  const track = fn => context?.control?.runTool ? context.control.runTool(fn) : fn();
+  if (!context || READ_ONLY.has(tool) || readOnlyMcp) return track(execute);
   const operationId = randomUUID();
   const fingerprint = createHash("sha256").update(JSON.stringify(scope ? [tool, stableInput(input), scope] : [tool, stableInput(input)])).digest("hex");
   await reconcile(context, tool, input, fingerprint, requestApproval, scope);
@@ -134,11 +165,18 @@ export async function executeDurableTool(tool, input, execute, requestApproval, 
     await context.operation({ ...intent, state: "cancelled", resolution: "aborted-before-execution" });
     abortIfNeeded(context);
   }
+  // Model handoff must not abort an in-flight effect or its durable receipt.
+  // Do not count tools waiting for approval or waiting at a pause boundary.
+  return track(() => executeAndRecord(context, intent, execute));
+}
+
+async function executeAndRecord(context, intent, execute) {
+  const { tool } = intent;
   let result;
   try { result = await execute(); }
   catch (error) {
     // An exception does not prove an external side effect did not happen.
-    const uncertain = { ...intent, state: REPLAY_SAFE.has(tool) ? "failed" : "uncertain", error: String(error?.message || error).slice(0, 800) };
+    const uncertain = { ...intent, state: REPLAY_SAFE.has(tool) || error?.[noEffects] === true ? "failed" : "uncertain", error: String(error?.message || error).slice(0, 800) };
     await context.operation(uncertain);
     if (uncertain.state === "uncertain") (context.unresolved ||= []).push(uncertain);
     throw error;

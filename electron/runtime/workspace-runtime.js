@@ -10,11 +10,10 @@ import {
 } from "node:fs/promises";
 import {
   dirname,
-  isAbsolute,
   relative,
   resolve,
-  sep,
 } from "node:path";
+import { filePathInside, nativeFilePath } from "./file-access-policy.js";
 import { normalizeLocalPath } from "../link-target.js";
 import { localControlGitOptions } from "../control/policy.js";
 
@@ -89,16 +88,38 @@ function globSource(source) {
   return output;
 }
 
-export function pathMatchesGlobs(path, includeGlobs, excludeGlobs) {
-  const normalized = String(path || "").replace(/\\/g, "/");
-  const matches = glob => {
-    const pattern = String(glob).replaceAll('\\', '/');
-    return globExpression(pattern).test(pattern.includes('/') ? normalized : normalized.split('/').at(-1));
-  };
-  if (includeGlobs.length && !includeGlobs.some(matches)) {
-    return false;
+const GLOB_REGEX_CACHE = new Map();
+
+function cachedGlobMatcher(glob) {
+  const pattern = String(glob).replaceAll('\\', '/');
+  let entry = GLOB_REGEX_CACHE.get(pattern);
+  if (!entry) {
+    entry = { regex: globExpression(pattern), fullPath: pattern.includes('/') };
+    if (GLOB_REGEX_CACHE.size >= 512) GLOB_REGEX_CACHE.clear();
+    GLOB_REGEX_CACHE.set(pattern, entry);
   }
-  return !excludeGlobs.some((glob) => matches(glob.replace(/^!+/, "")));
+  return entry;
+}
+
+export function compileGlobMatcher(includeGlobs = [], excludeGlobs = []) {
+  if (!includeGlobs.length && !excludeGlobs.length) return () => true;
+  const includes = includeGlobs.map(cachedGlobMatcher);
+  const excludes = excludeGlobs.map((glob) => cachedGlobMatcher(String(glob).replace(/^!+/, "")));
+  return (path) => {
+    const normalized = String(path || "").replace(/\\/g, "/");
+    let base = null;
+    const test = (entry) => {
+      if (entry.fullPath) return entry.regex.test(normalized);
+      if (base === null) base = normalized.split('/').at(-1);
+      return entry.regex.test(base);
+    };
+    if (includes.length && !includes.some(test)) return false;
+    return !excludes.some(test);
+  };
+}
+
+export function pathMatchesGlobs(path, includeGlobs, excludeGlobs) {
+  return compileGlobMatcher(includeGlobs, excludeGlobs)(path);
 }
 
 function parseRipgrepText(value) {
@@ -239,41 +260,20 @@ function throwIfAborted(signal) {
   if (signal?.aborted) throw createAbortError();
 }
 
-export function isPathInside(rootPath, candidatePath) {
-  const root = resolve(rootPath);
-  const candidate = resolve(candidatePath);
-  const pathFromRoot = relative(root, candidate);
-  return (
-    pathFromRoot === "" ||
-    (
-      pathFromRoot !== ".." &&
-      !pathFromRoot.startsWith(`..${sep}`) &&
-      !pathFromRoot.startsWith("..") &&
-      !isAbsolute(pathFromRoot)
-    )
-  );
-}
+// Preview and native tools share the lexical boundary. Preview still requires
+// the real path to stay inside the workspace even with external access enabled.
+export const isPathInside = filePathInside;
 
 export function resolveWorkspacePath(workspaceRoot, requestedPath) {
   if (typeof requestedPath !== "string" || requestedPath.includes("\0")) {
     throw new Error("Invalid workspace path.");
   }
-  let requested = normalizeLocalPath(requestedPath);
+  const requested = normalizeLocalPath(requestedPath);
   if (!requested || requested.includes("\0")) {
     throw new Error("Invalid workspace path.");
   }
-  // Markdown and agents often write "/src/a.png" as workspace-root relative.
-  // On Windows that would otherwise resolve to the drive root and escape.
-  if (process.platform === "win32" && requested.startsWith("/") && !/^[a-zA-Z]:/.test(requested.slice(1))) {
-    requested = requested.replace(/^\/+/, "");
-  }
   const root = resolve(workspaceRoot || ".");
-  const targetPath =
-    !requested || requested === "."
-      ? root
-      : isAbsolute(requested) || /^[a-zA-Z]:\//.test(requested)
-        ? resolve(requested)
-        : resolve(root, requested);
+  const targetPath = nativeFilePath(root, requested);
   if (!isPathInside(root, targetPath)) {
     throw new Error("Path escapes the authorized workspace.");
   }

@@ -3,7 +3,7 @@ import { watch } from 'node:fs';
 import { lstat, readdir } from 'node:fs/promises';
 import { basename, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { ripgrepExecutable, TREE_IGNORES, verifyExistingTarget, isPathInside, pathMatchesGlobs } from './workspace-runtime.js';
+import { ripgrepExecutable, TREE_IGNORES, verifyExistingTarget, isPathInside, compileGlobMatcher } from './workspace-runtime.js';
 import { withSearchSession } from './search-session.js';
 
 const IGNORES = new Set([...TREE_IGNORES, '.tmp', '.cache', '.aporiax', '.gradle', 'release', 'build']);
@@ -162,11 +162,13 @@ export async function findWorkspaceFiles({ workspaceRoot, requestedPath = '.', q
       }
       candidates.push(...[...directories].map(path => ({ path, type: 'directory' })));
     }
+    const tokens = needle ? needle.split(/\s+/) : [];
+    const matchesGlobs = compileGlobMatcher(includeGlobs, excludeGlobs);
     const matches = [];
     for (const candidate of candidates) {
       session.check();
       const path = candidate.path.toLowerCase(), name = basename(path);
-      if (!needle.split(/\s+/).every(token => path.includes(token)) || !pathMatchesGlobs(candidate.path, includeGlobs, excludeGlobs)) continue;
+      if ((tokens.length && !tokens.every(token => path.includes(token))) || !matchesGlobs(candidate.path)) continue;
       const score = name === needle ? 0 : name.startsWith(needle) ? 1 : name.includes(needle) ? 2 : 3;
       matches.push({ ...candidate, score });
     }

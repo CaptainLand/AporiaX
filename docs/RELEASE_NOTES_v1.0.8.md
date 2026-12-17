@@ -34,5 +34,5 @@ Windows x64 · 2026-10-23
 ## 下载
 
 - [Windows x64 安装版](https://github.com/CaptainLand/AporiaX/releases/download/v1.0.8/AporiaX-Setup-1.0.8-x64.exe)
-- [国内下载镜像](https://aporiax.cloud/downloads/AporiaX-Setup-1.0.8-x64.exe)
+- [当前下载页](https://captainland.github.io/AporiaX_web/#download)
 - [SHA-256 校验清单](https://github.com/CaptainLand/AporiaX/releases/download/v1.0.8/SHA256SUMS-1.0.8.txt)

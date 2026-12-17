@@ -1,3 +1,4 @@
+import { withPresets } from './fixtures/role-settings.js';
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -30,7 +31,8 @@ try {
     const text = body.messages.map((m) => m.content || "").join("\n");
     assert(!text.includes("Harness orchestration preflight"), "default avoids an extra planner round");
     if (text.includes("You are the AporiaX builder subagent.")) {
-      assert(!body.tools.some((tool) => ["delegate_subagent", "run_command", "github_push"].includes(tool.function.name)));
+      assert(!body.tools.some((tool) => ["delegate_subagent", "github_push"].includes(tool.function.name)));
+      assert(body.tools.some(tool => tool.function.name === 'run_command'));
       assert.match(text, /Keep the original palette/);
       assert.doesNotMatch(text, /You may run relevant build/);
       if (++worker === 1) return call("outside", "apply_patch", { path: "src/a.txt", patch: "--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-untouched\n+oops\n" });
@@ -45,7 +47,7 @@ try {
     return call("finish", "finish_task", { status: "completed", summary: "Updated a.txt. Tests not run." });
   };
   const events = [];
-  const result = await runHarness({ runId: "autonomous", workspacePath: root, permission: "workspace-write", approvalMode: "full-auto", signal: controller.signal, language: "en",
+  const result = await runHarness({ roleSettings: withPresets('builder'), runId: "autonomous", workspacePath: root, permission: "workspace-write", approvalMode: "full-auto", signal: controller.signal, language: "en",
     messages: [{ role: "user", content: "Modify one file. Keep the original palette and do not add dependencies." }], onEvent: (e) => events.push(e),
     provider: { id: "fake", name: "fake", vendor: "openai", baseUrl: "https://test.invalid/v1", apiKey: "fake", models: [{ id: "test", supportsTools: true, contextWindow: 64000 }] }, modelId: "test" });
   assert.equal(result.status, "completed", JSON.stringify({ content: result.content, contextBudget: result.contextBudget, requests: result.contextStats?.requests })); assert.equal(result.subagents.length, 1);

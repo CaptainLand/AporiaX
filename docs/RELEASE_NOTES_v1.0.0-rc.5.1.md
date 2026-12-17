@@ -1,6 +1,6 @@
 # AporiaX 1.0.0-rc.5.1
 
-RC5 的 Windows 更新安装修复版本。官网：https://aporiax.cloud
+RC5 的 Windows 更新安装修复版本。官网：https://captainland.github.io/AporiaX_web/
 
 ## 修复
 
@@ -17,8 +17,8 @@ RC5 的 Windows 更新安装修复版本。官网：https://aporiax.cloud
 
 ## 下载
 
-- 安装版：https://aporiax.cloud/downloads/AporiaX-Setup-1.0.0-rc.5.1-x64.exe
-- 便携版：https://aporiax.cloud/downloads/AporiaX-Portable-1.0.0-rc.5.1-x64.exe
+- 安装版：https://captainland.github.io/AporiaX_web/#download
+- 便携版：https://captainland.github.io/AporiaX_web/#download
 - GitHub：https://github.com/CaptainLand/AporiaX/releases/tag/v1.0.0-rc.5.1
 
 升级不会自动删除未注册的旧副本，请确认启动入口及“关于”中的版本。
