@@ -6,6 +6,6 @@ A desktop agent for your own workspace. No sign-up required. Tasks and execution
 
 The Windows x64 installer uses a separate data directory. Model weights are not bundled. Online tools and initial OCR language downloads require network access.
 
-With Node.js 22.12 or newer, run `npm ci`, `npm run build`, then `npm start`. Add a model in Settings → Models & APIs. Use `npm run dist:win` on Windows x64 to build a local installer without publishing.
+With Node.js 22.16 or newer, run `npm ci`, `npm run build`, then `npm start`. Add a model in Settings → Models & APIs. Use `npm run dist:win` on Windows x64 to build a local installer without publishing.
 
 [Local control](docs/LOCAL_CONTROL.md) · [License](LICENSE) · [Notices](licenses/NOTICE.txt)

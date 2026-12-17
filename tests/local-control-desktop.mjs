@@ -404,19 +404,20 @@ try {
         const editing = external || JSON.stringify(body.messages).includes("native-edit");
         const scenario = external ? "native-external" : editing ? "native-edit" : "native-review";
         const requests = realRequests.get(scenario) || []; requests.push(body); realRequests.set(scenario, requests);
-        assert.ok(requests.length <= (editing ? 4 : 2), "Native loop made unexpected extra provider calls");
+        assert.ok(requests.length <= (editing ? 5 : 3), "Native loop made unexpected extra provider calls");
         assert.equal(body.model, "model-allowed");
         const toolNames = body.tools.map(tool => tool.function.name);
-        assert.ok(toolNames.includes("read_file"));
+        assert.ok(toolNames.includes(requests.length === 1 ? "enable_task_tools" : "read_file"), toolNames.join(","));
         assert.equal(toolNames.includes("search_skills"), false);
         assert.equal(toolNames.includes("browser_open"), false);
         assert.equal(toolNames.includes("run_command"), false);
         let toolName, input;
-        if (requests.length === 1) { toolName = "read_file"; input = { path: "readme.txt" }; }
-        else if (editing && requests.length === 2) {
+        if (requests.length === 1) { toolName = "enable_task_tools"; input = { groups: ["workspace_read", "planning", ...(editing ? ["workspace_write"] : [])] }; }
+        else if (requests.length === 2) { toolName = "read_file"; input = { path: "readme.txt" }; }
+        else if (editing && requests.length === 3) {
           assert.ok(JSON.stringify(body.messages).includes("local uncommitted version"), "The real read_file result must reach the provider");
           toolName = "write_file"; input = { path: external ? join(otherSource, "private.txt") : "native-output.txt", content: "Native agent wrote this output\n" };
-        } else if (editing && requests.length === 3) { toolName = "read_file"; input = { path: external ? join(otherSource, "private.txt") : "native-output.txt" }; }
+        } else if (editing && requests.length === 4) { toolName = "read_file"; input = { path: external ? join(otherSource, "private.txt") : "native-output.txt" }; }
         else { toolName = "finish_task"; input = { status: "completed", summary: editing ? "Native edit verified." : "Native review completed." }; }
         const payload = { choices: [{ delta: { tool_calls: [{ index: 0, id: `${scenario}-${requests.length}`, type: "function",
           function: { name: toolName, arguments: JSON.stringify(input) } }] }, finish_reason: "tool_calls" }], usage: { prompt_tokens: 40, completion_tokens: 10 } };
@@ -455,7 +456,7 @@ try {
       assert.equal(result.status, "completed", JSON.stringify(result.result));
       assert.match(result.result.content, instruction !== "native-review" ? /Native edit verified/ : /Native review completed/);
       assert.ok(result.result.steps.some(step => step.name === "read_file" && step.success === true));
-      assert.equal(result.result.controlUsage.modelCalls, instruction !== "native-review" ? 4 : 2);
+      assert.equal(result.result.controlUsage.modelCalls, instruction !== "native-review" ? 5 : 3);
       if (instruction === "native-external") {
         assert.equal(await readFile(join(otherSource, "private.txt"), "utf8"), "Native agent wrote this output\n");
         assert.deepEqual(result.result.workspaceChanges, [], "External host changes are not workspace patch artifacts");
@@ -496,7 +497,7 @@ try {
     assert.equal(packagedBridge, join(directory, "resources", "control-bridge.cjs"));
     const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
     assert.ok(pkg.build.extraResources.some(entry => entry.from === "build/control-bridge.cjs" && entry.to === "control-bridge.cjs"));
-    assert.match(pkg.scripts.build, /build:control-bridge/);
+    assert.match(pkg.scripts.build, /node scripts\/build-control-bridge\.mjs/);
   });
 
   console.log(`Local control desktop integration: ${checks} checks passed (real HTTP, detached Runtime, durable journal, policy gates, worktrees, cancellation and restart).`);

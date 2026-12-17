@@ -146,10 +146,11 @@ try {
   try {
     globalThis.fetch = async (_url, request) => {
       const body = JSON.parse(request.body); modelCalls++;
-      assert(modelCalls <= 2, "reading a Skill resource must not loop or ask for unrelated approvals");
+      assert(modelCalls <= 3, "reading a Skill resource must not loop or ask for unrelated approvals");
+      if (modelCalls === 1) return new Response('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "extensions", type: "function", function: { name: "enable_task_tools", arguments: JSON.stringify({ groups: ["extensions"] }) } }] } }] }) + '\n\ndata: [DONE]\n\n');
       assert(body.tools.some((tool) => tool.function.name === "read_skill_resource"));
-      if (modelCalls === 1) return new Response('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "read-package", type: "function", function: { name: "read_skill_resource", arguments: JSON.stringify({ skill: "custom-skill", path: "ref.txt" }) } }] } }] }) + '\n\ndata: [DONE]\n\n');
-      const output = body.messages.find((item) => item.role === "tool");
+      if (modelCalls === 2) return new Response('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "read-package", type: "function", function: { name: "read_skill_resource", arguments: JSON.stringify({ skill: "custom-skill", path: "ref.txt" }) } }] } }] }) + '\n\ndata: [DONE]\n\n');
+      const output = body.messages.find((item) => item.tool_call_id === "read-package");
       assert.match(output.content, /v2/); assert.match(output.content, /skill-resource/);
       return new Response('data: {"choices":[{"delta":{"content":"Read complete."}}]}\n\ndata: [DONE]\n\n');
     };
@@ -158,7 +159,7 @@ try {
       modelId: "test", permission: "read-only", messages: [{ role: "user", content: "Read ref.txt from custom-skill and report; do not edit files." }],
       requestApproval: () => { throw new Error("Resource read unexpectedly required approval"); },
     });
-    assert.equal(result.status, "completed"); assert.equal(modelCalls, 2);
+    assert.equal(result.status, "completed"); assert.equal(modelCalls, 3);
   } finally { globalThis.fetch = originalFetch; }
   console.log("Extension ecosystem: YAML, provenance, references, pinned packages, rollback, concurrency, MCP state/secrets/import and Word formatting/path boundaries: PASS");
 } finally { await rm(root, { recursive: true, force: true }); }

@@ -27,7 +27,7 @@ try {
   const skills = join(root, "skills"); await mkdir(join(skills, "asteroid"), { recursive: true });
   await writeFile(join(skills, "asteroid", "SKILL.md"), "---\nname: asteroid\ndescription: asteroid fixture diagnostics\nauto: false\n---\nRead references.txt before querying Fixture MCP. No edits.");
   await writeFile(join(skills, "asteroid", "references.txt"), "REFERENCE_CONTENT: tool_39 can report not found; tool_00 is a safe alternative.");
-  let count = 0, steered = false, resolutions = 0;
+  let discovery = 0, count = 0, steered = false, resolutions = 0;
   const initialServer = { ...server, id: "alpha" };
   let configuredServers = [initialServer, server];
   installMcpSteeringProvider(async (request, current) => {
@@ -36,7 +36,12 @@ try {
     return selectConfiguredMcpServers(request, current, configuredServers);
   });
   globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(init.body); count++; assert(count <= 7);
+    const body = JSON.parse(init.body);
+    if (!discovery++) {
+      assert(body.tools.some(tool => tool.function.name === "enable_task_tools"));
+      return call("enable_task_tools", { groups: ["extensions"] });
+    }
+    count++; assert(count <= 7);
     const last = body.messages.filter(message => message.role === "tool").at(-1);
     if (count === 1) {
       assert(!body.tools.some(tool => tool.function.name.startsWith("mcp__fixture")));
@@ -89,9 +94,14 @@ try {
     assert.equal(resumed.status, 'completed', resumed.content); assert.equal(resumedRequests, 1); assert.equal(resumed.steps.length, result.steps.length, 'retain confirmed tool history without replay');
   }
   // Global installed Skills must remain callable without a project workspace.
-  count = 0;
+  count = 0; discovery = 0;
   globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(init.body); count++; assert(count <= 2);
+    const body = JSON.parse(init.body);
+    if (!discovery++) {
+      assert(body.tools.some(tool => tool.function.name === "enable_task_tools"));
+      return call("enable_task_tools", { groups: ["extensions"] });
+    }
+    count++; assert(count <= 2);
     if(count === 1) { assert(body.tools.some(tool => tool.function.name === "read_skill_resource")); return call("read_skill_resource", { skill: "asteroid", path: "references.txt" }); }
     assert.match(body.messages.filter(message => message.role === "tool").at(-1).content, /REFERENCE_CONTENT/);
     return answer("Global Skill resource read.");

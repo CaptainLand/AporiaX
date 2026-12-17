@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node: [22.12.0, 22.16.0]
+        node: [22.16.0, 22.22.1]
         include:
           - os: ubuntu-latest
             node: '22'

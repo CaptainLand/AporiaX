@@ -206,8 +206,8 @@ try {
     assert.equal(calls, 2);
   });
 
-  await check('Explore/Review/Verify inherit parent ceilings and selected tool subsets; Builder/Curator gain no network authority', async () => {
-    for (const role of ['explore', 'review', 'verify']) {
+  await check('All six role profiles inherit parent ceilings and selected tool subsets', async () => {
+    for (const role of ['subagent', 'explore', 'review', 'verify', 'builder', 'curator']) {
       assert(NATIVE_ROLE_TOOLS[role].includes('web_search'));
       const definition = roleDefinition(defaultRole(role));
       assert(definition.tools.includes('web_search'));
@@ -217,7 +217,6 @@ try {
       const restricted = roleDefinition({ ...defaultRole(role), tools: ['read_file'] });
       assert(!restricted.tools.includes('web_search'));
     }
-    for (const role of ['builder', 'curator']) assert(!NATIVE_ROLE_TOOLS[role].includes('web_search'));
     const evidence = subagentEvidence('web_search', { query: 'facts', results: sample });
     assert.equal(evidence.sources[0].url, sample[0].url);
     assert.match(evidence.preview, /example.com/);

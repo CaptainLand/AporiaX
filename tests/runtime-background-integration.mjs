@@ -25,7 +25,7 @@ try {
     globalThis.fetch = async (_url, options) => {
       const body = JSON.parse(options.body);
       const text = body.messages.map((m) => typeof m.content === "string" ? m.content : "").join("\n");
-      if (text.includes("You are the AporiaX explore subagent.")) {
+      if (text.includes("You are an AporiaX Subagent.")) {
         if (++childRounds === 1) return call("read-note", "read_file", { path: "notes.txt" });
         childWaiting.resolve();
         await new Promise((resolve, reject) => {
@@ -36,13 +36,14 @@ try {
         });
         return sse({ content: "Required exploration evidence collected." });
       }
-      if (++mainRounds === 1) return call("delegate", "delegate_subagent", {
-        role: "explore", task: "Inspect notes.txt", scope: ["notes.txt"], background: true,
+      if (++mainRounds === 1) return call("agents", "enable_task_tools", { groups: ["agents"] });
+      if (mainRounds === 2) return call("delegate", "delegate_subagent", {
+        role: "subagent", task: "Inspect notes.txt", scope: ["notes.txt"], background: true,
         required_for_completion: !optional,
       });
       await childWaiting.promise;
       if (!optional) allowChildFinish.resolve();
-      if (!optional && mainRounds === 3) return call('accept', 'review_subagent_result', {
+      if (!optional && mainRounds === 4) return call('accept', 'review_subagent_result', {
         agent_id: 'background-false-sub-1', report_id: 'background-false-sub-1:1', decision: 'accepted', reason: 'Read the returned note evidence; it answers the delegated question.', evidence_ids: ['background-false-sub-1:1:read-note'],
       });
       return sse({ content: "Main answer ready." });
@@ -54,9 +55,9 @@ try {
         sandboxStatusResolver: async () => ({ available: false, state: "unavailable", autoApprovalSafe: false }),
         requestApproval: async () => ({ approved: false }), onEvent: (event) => events.push(event) });
       assert.equal(result.status, "completed", result.content);
-      assert.equal(mainRounds, optional ? 2 : 4, "required work is collected and explicitly accepted; optional work does not block delivery");
+      assert.equal(mainRounds, optional ? 3 : 5, "required work is collected and explicitly accepted; optional work does not block delivery");
       assert.equal(childAborted, optional);
-      assert.equal(result.usage.total_tokens, optional ? 33 : 66, "completed child and acceptance calls stay counted, without double counting");
+      assert.equal(result.usage.total_tokens, optional ? 44 : 77, "tool discovery, completed child and acceptance calls stay counted, without double counting");
       assert.equal(events.some((e) => e.type === "subagent.optional.skipped"), optional);
     } finally { clearTimeout(deadline); controller.abort(); allowChildFinish.resolve(); }
   }

@@ -8,6 +8,6 @@ Windows x64 安装包与普通版使用独立的安装目录和配置。应用�
 
 ## 从源码启动
 
-安装 Node.js 22.12 或更新版本，依次运行 `npm ci`、`npm run build`、`npm start`。打开「设置 → 模型与 API」添加模型服务。Windows x64 可用 `npm run dist:win` 构建安装包，默认不会发布。
+安装 Node.js 22.16 或更新版本，依次运行 `npm ci`、`npm run build`、`npm start`。打开「设置 → 模型与 API」添加模型服务。Windows x64 可用 `npm run dist:win` 构建安装包，默认不会发布。
 
 [本地控制接口](docs/LOCAL_CONTROL.md) · [源码许可](LICENSE) · [第三方声明](licenses/NOTICE.txt)
